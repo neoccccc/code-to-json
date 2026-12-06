@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { readJsonFile, writeCanonicalIndex } from '../packages/fact-cli/lib/canonical.mjs';
-import { buildTodo, linkLoadedIndexes, queryIndex } from '../packages/fact-cli/lib/link-query.mjs';
-import { applyPatch, validateIndex } from '../packages/fact-cli/lib/patch-validate.mjs';
-import { scanRepository, syncRepository } from '../packages/fact-cli/lib/repo-scan.mjs';
+import { readJsonFile, writeCanonicalIndex } from '../skills/code-to-json/scripts/lib/canonical.mjs';
+import { buildTodo, linkLoadedIndexes, queryIndex } from '../skills/code-to-json/scripts/lib/link-query.mjs';
+import { applyPatch, validateIndex } from '../skills/code-to-json/scripts/lib/patch-validate.mjs';
+import { scanRepository, syncRepository } from '../skills/code-to-json/scripts/lib/repo-scan.mjs';
 
 const BOOTSTRAP_CLI_PATH = path.resolve('skills/code-to-json/scripts/fact-cli.mjs');
 const UPDATE_CLI_PATH = path.resolve('skills/fact-index-update/scripts/fact-cli.mjs');
@@ -735,6 +735,23 @@ test('both skills include standalone package.json and run cleanly when copied in
   assert.ok(updatePkg.dependencies['web-tree-sitter']);
   assert.equal(fs.existsSync(path.join(destBootstrap, 'scripts/vendor')), false);
   assert.equal(fs.existsSync(path.join(destUpdate, 'scripts/vendor')), false);
+
+  // Verify shared CLI scripts & JSON schema stay byte-identical across both skills
+  assert.equal(
+    fs.readFileSync(path.join(destBootstrap, 'scripts/fact-cli.mjs'), 'utf8'),
+    fs.readFileSync(path.join(destUpdate, 'scripts/fact-cli.mjs'), 'utf8')
+  );
+  assert.equal(
+    fs.readFileSync(path.join(destBootstrap, 'references/fact_index.schema.json'), 'utf8'),
+    fs.readFileSync(path.join(destUpdate, 'references/fact_index.schema.json'), 'utf8')
+  );
+  for (const libFile of fs.readdirSync(path.join(destBootstrap, 'scripts/lib'))) {
+    assert.equal(
+      fs.readFileSync(path.join(destBootstrap, 'scripts/lib', libFile), 'utf8'),
+      fs.readFileSync(path.join(destUpdate, 'scripts/lib', libFile), 'utf8'),
+      `Mismatch in scripts/lib/${libFile} between code-to-json and fact-index-update`
+    );
+  }
 
   // Simulate `npm install --prefix <skill>` offline inside sandbox by linking installed packages
   fs.symlinkSync(path.resolve('node_modules'), path.join(destBootstrap, 'node_modules'));

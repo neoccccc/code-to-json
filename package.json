@@ -4,15 +4,12 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "packages/fact-cli"
+    "skills/*"
   ],
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
-    "build": "node scripts/build-skills.mjs",
-    "build:check": "node scripts/build-skills.mjs --check",
-    "test": "node scripts/build-skills.mjs --check && node --test tests/*.test.mjs",
-    "cli": "node packages/fact-cli/fact-cli.mjs"
+    "test": "node --test tests/*.test.mjs"
   }
 }
