@@ -1,0 +1,13 @@
+{
+  "name": "code-to-json-skill",
+  "version": "0.1.0",
+  "description": "Portable code-to-json agent skill and Tree-sitter CLI for generating and maintaining fact_index.json.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "^0.25.3"
+  }
+}

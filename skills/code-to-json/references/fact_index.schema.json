@@ -1,0 +1,255 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://code-to-json.local/schemas/fact_index.schema.json",
+  "title": "Codebase Fact Index (MVP)",
+  "description": "Single-source-of-truth codebase index combining deterministic AST/file facts with source-anchored semantic facts and cross-repo links.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "snapshot", "repo", "files", "symbols", "facts"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "type": "string", "const": "0.1" },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "dirty", "generated_at"],
+      "properties": {
+        "commit": { "type": ["string", "null"] },
+        "dirty": { "type": "boolean" },
+        "generated_at": { "type": "string" }
+      }
+    },
+    "repo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "languages", "packages", "dependencies", "scripts"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "languages": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ecosystem", "name", "version", "path"],
+            "properties": {
+              "ecosystem": { "type": "string" },
+              "name": { "type": "string" },
+              "version": { "type": ["string", "null"] },
+              "path": { "type": "string" }
+            }
+          }
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ecosystem", "name", "version", "scope", "source", "resolved_repo"],
+            "properties": {
+              "ecosystem": { "type": "string" },
+              "name": { "type": "string" },
+              "version": { "type": ["string", "null"] },
+              "scope": {
+                "type": "string",
+                "enum": ["runtime", "dev", "peer", "optional"]
+              },
+              "source": { "type": "string" },
+              "resolved_repo": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "scripts": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "path",
+          "sha256",
+          "language",
+          "lines",
+          "imports",
+          "exports",
+          "env_keys",
+          "summary",
+          "stale"
+        ],
+        "properties": {
+          "id": { "type": "string", "pattern": "^file:.+" },
+          "path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "language": { "type": "string" },
+          "lines": { "type": "integer", "minimum": 0 },
+          "imports": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["source", "specifiers", "resolved_file"],
+              "properties": {
+                "source": { "type": "string" },
+                "specifiers": { "type": "array", "items": { "type": "string" } },
+                "resolved_file": { "type": ["string", "null"] }
+              }
+            }
+          },
+          "exports": { "type": "array", "items": { "type": "string" } },
+          "env_keys": { "type": "array", "items": { "type": "string" } },
+          "summary": { "type": ["string", "null"] },
+          "stale": { "type": "boolean" }
+        }
+      }
+    },
+    "symbols": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "file",
+          "name",
+          "qualified_name",
+          "kind",
+          "exported",
+          "lines",
+          "hash",
+          "signature",
+          "value",
+          "docstring",
+          "calls",
+          "summary",
+          "stale"
+        ],
+        "properties": {
+          "id": { "type": "string", "pattern": "^sym:.+#.+:[a-z_]+(@[0-9]+)?$" },
+          "file": { "type": "string", "pattern": "^file:.+" },
+          "name": { "type": "string", "minLength": 1 },
+          "qualified_name": { "type": "string", "minLength": 1 },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "function",
+              "method",
+              "constructor",
+              "class",
+              "constant",
+              "variable",
+              "interface",
+              "type",
+              "enum"
+            ]
+          },
+          "exported": { "type": "boolean" },
+          "lines": {
+            "type": "array",
+            "prefixItems": [
+              { "type": "integer", "minimum": 1 },
+              { "type": "integer", "minimum": 1 }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "signature": { "type": "string" },
+          "value": { "type": ["string", "number", "boolean", "null"] },
+          "docstring": { "type": ["string", "null"] },
+          "calls": { "type": "array", "items": { "type": "string" } },
+          "summary": { "type": ["string", "null"] },
+          "stale": { "type": "boolean" }
+        }
+      }
+    },
+    "facts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "category",
+          "statement",
+          "data",
+          "links",
+          "sources",
+          "stale",
+          "stale_reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^fact:(overview|architecture|interface|data|flow|config|operations|constraint):[a-z0-9]+(-[a-z0-9]+)*$"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "overview",
+              "architecture",
+              "interface",
+              "data",
+              "flow",
+              "config",
+              "operations",
+              "constraint"
+            ]
+          },
+          "statement": { "type": "string", "minLength": 1 },
+          "data": {
+            "type": "object",
+            "minProperties": 1
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["repo", "target_id", "relation", "origin"],
+              "properties": {
+                "repo": { "type": "string", "minLength": 1 },
+                "target_id": { "type": "string", "minLength": 1 },
+                "relation": { "type": "string", "minLength": 1 },
+                "origin": { "type": "string", "enum": ["linked", "manual"] }
+              }
+            }
+          },
+          "sources": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["file", "symbol", "lines"],
+              "properties": {
+                "file": { "type": "string", "pattern": "^file:.+" },
+                "symbol": { "type": ["string", "null"] },
+                "lines": {
+                  "type": "array",
+                  "prefixItems": [
+                    { "type": "integer", "minimum": 1 },
+                    { "type": "integer", "minimum": 1 }
+                  ],
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              }
+            }
+          },
+          "stale": { "type": "boolean" },
+          "stale_reason": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

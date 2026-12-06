@@ -1,0 +1,16 @@
+{
+  "name": "code-to-json-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "skills/code-to-json"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "cli": "node skills/code-to-json/scripts/fact-cli.mjs"
+  }
+}

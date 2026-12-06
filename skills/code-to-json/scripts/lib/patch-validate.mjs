@@ -1,0 +1,405 @@
+import {
+  FACT_CATEGORIES,
+  FACT_ID_REGEX,
+  canonicalizeIndex,
+} from './canonical.mjs';
+
+function isPlainNonEmptyObject(val) {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0);
+}
+
+function isNonEmptyStringArray(val) {
+  return Array.isArray(val) && val.length > 0 && val.every((x) => typeof x === 'string' && x.trim().length > 0);
+}
+
+export function validateFactDataByCategory(factId, category, data) {
+  const errors = [];
+  if (!isPlainNonEmptyObject(data)) {
+    errors.push(`${factId}: fact.data is required and must be a non-empty object with concrete code values.`);
+    return errors;
+  }
+
+  switch (category) {
+    case 'overview':
+      if (!isNonEmptyStringArray(data.entrypoints)) {
+        errors.push(`${factId}: overview fact.data must include non-empty 'entrypoints' (string[]).`);
+      }
+      break;
+    case 'architecture':
+      if (!isNonEmptyStringArray(data.targets)) {
+        errors.push(`${factId}: architecture fact.data must include non-empty 'targets' (string[]).`);
+      }
+      break;
+    case 'interface':
+      if (data.role !== 'provider' && data.role !== 'consumer') {
+        errors.push(`${factId}: interface fact.data.role must be 'provider' or 'consumer'.`);
+      }
+      if (typeof data.channel !== 'string' || !data.channel.trim()) {
+        errors.push(`${factId}: interface fact.data.channel must be a non-empty string.`);
+      }
+      if (!isNonEmptyStringArray(data.identifiers)) {
+        errors.push(`${factId}: interface fact.data.identifiers must be a non-empty string[].`);
+      }
+      break;
+    case 'data':
+      if (typeof data.name !== 'string' || !data.name.trim()) {
+        errors.push(`${factId}: data fact.data.name must be a non-empty string.`);
+      }
+      if (
+        !(Array.isArray(data.fields) && data.fields.length > 0) &&
+        !isPlainNonEmptyObject(data.fields)
+      ) {
+        errors.push(`${factId}: data fact.data.fields must be a non-empty array or object.`);
+      }
+      break;
+    case 'flow':
+      if (typeof data.trigger !== 'string' || !data.trigger.trim()) {
+        errors.push(`${factId}: flow fact.data.trigger must be a non-empty string.`);
+      }
+      if (!isNonEmptyStringArray(data.steps)) {
+        errors.push(`${factId}: flow fact.data.steps must be a non-empty string[].`);
+      }
+      break;
+    case 'config':
+      if (!isNonEmptyStringArray(data.keys)) {
+        errors.push(`${factId}: config fact.data.keys must be a non-empty string[].`);
+      }
+      break;
+    case 'operations':
+      if (
+        !isNonEmptyStringArray(data.commands) &&
+        !isPlainNonEmptyObject(data.commands)
+      ) {
+        errors.push(`${factId}: operations fact.data.commands must be a non-empty array or object.`);
+      }
+      break;
+    case 'constraint':
+      if (!isNonEmptyStringArray(data.targets)) {
+        errors.push(`${factId}: constraint fact.data.targets must be a non-empty string[].`);
+      }
+      if (!isPlainNonEmptyObject(data.values)) {
+        errors.push(`${factId}: constraint fact.data.values must be a non-empty object of concrete values.`);
+      }
+      break;
+    default:
+      errors.push(`${factId}: unknown category '${category}'.`);
+  }
+
+  return errors;
+}
+
+/**
+ * Applies an incremental semantic patch to an existing `fact_index.json` without
+ * requiring the agent to rewrite the whole file.
+ *
+ * Supported patch keys:
+ * - `file_summaries`: `{ "file:src/a.js": "Summary..." }`
+ * - `symbol_summaries`: `{ "sym:src/a.js#fn:function": "Summary..." }`
+ * - `facts`: `[ { id, category, statement, data, sources, links? } ]` (upserts by `id`, preserving manual links unless `links` explicitly passed)
+ * - `delete_facts`: `[ "fact:..." ]`
+ * - `add_links`: `[ { fact_id, repo, target_id, relation, origin?: "manual" } ]`
+ * - `mark_fresh`: `[ "file:...", "sym:...", "fact:..." ]`
+ */
+export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } = {}) {
+  const index = structuredClone(existingIndex);
+  const errors = [];
+
+  const fileMap = new Map((index.files || []).map((f) => [f.id, f]));
+  const symbolMap = new Map((index.symbols || []).map((s) => [s.id, s]));
+  const factMap = new Map((index.facts || []).map((f) => [f.id, f]));
+
+  // 1. Delete obsolete facts first
+  for (const delId of patch.delete_facts || []) {
+    factMap.delete(delId);
+  }
+
+  // 2. File summaries
+  for (const [fileId, summary] of Object.entries(patch.file_summaries || {})) {
+    const file = fileMap.get(fileId);
+    if (!file) {
+      errors.push(`Unknown file ID in file_summaries: '${fileId}'`);
+      continue;
+    }
+    file.summary = summary;
+    file.stale = false;
+  }
+
+  // 3. Symbol summaries
+  for (const [symId, summary] of Object.entries(patch.symbol_summaries || {})) {
+    const sym = symbolMap.get(symId);
+    if (!sym) {
+      errors.push(`Unknown symbol ID in symbol_summaries: '${symId}'`);
+      continue;
+    }
+    sym.summary = summary;
+    sym.stale = false;
+  }
+
+  // 4. Upsert facts
+  for (const incoming of patch.facts || []) {
+    if (!incoming || typeof incoming !== 'object') {
+      errors.push('Invalid entry in patch.facts: expected object.');
+      continue;
+    }
+    if (!FACT_ID_REGEX.test(incoming.id || '')) {
+      errors.push(
+        `Invalid fact ID '${incoming.id}'. Must match 'fact:<category>:<kebab-slug>'.`
+      );
+      continue;
+    }
+    const idCategory = incoming.id.split(':')[1];
+    const category = incoming.category || idCategory;
+    if (category !== idCategory) {
+      errors.push(
+        `${incoming.id}: fact.category '${category}' does not match ID prefix '${idCategory}'.`
+      );
+      continue;
+    }
+
+    if (factMap.has(incoming.id) && !allowOverwriteFacts) {
+      errors.push(`Fact ID '${incoming.id}' already exists (pass --upsert or update existing).`);
+      continue;
+    }
+
+    const dataErrors = validateFactDataByCategory(incoming.id, category, incoming.data);
+    if (dataErrors.length > 0) {
+      errors.push(...dataErrors);
+      continue;
+    }
+
+    if (!Array.isArray(incoming.sources) || incoming.sources.length === 0) {
+      errors.push(`${incoming.id}: fact.sources must be a non-empty array.`);
+      continue;
+    }
+
+    let sourceErr = false;
+    const normalizedSources = [];
+    for (const src of incoming.sources) {
+      const targetFile = fileMap.get(src.file);
+      if (!targetFile) {
+        errors.push(`${incoming.id}: unknown source file '${src.file}'.`);
+        sourceErr = true;
+        continue;
+      }
+      let lines = src.lines;
+      if (src.symbol) {
+        const targetSym = symbolMap.get(src.symbol);
+        if (!targetSym) {
+          errors.push(`${incoming.id}: unknown source symbol '${src.symbol}'.`);
+          sourceErr = true;
+          continue;
+        }
+        if (targetSym.file !== src.file) {
+          errors.push(
+            `${incoming.id}: symbol '${src.symbol}' belongs to '${targetSym.file}', not '${src.file}'.`
+          );
+          sourceErr = true;
+          continue;
+        }
+        if (!lines) {
+          lines = [...targetSym.lines];
+        }
+      }
+      if (!Array.isArray(lines) || lines.length !== 2) {
+        errors.push(`${incoming.id}: source for '${src.file}' requires lines: [start, end].`);
+        sourceErr = true;
+        continue;
+      }
+      normalizedSources.push({
+        file: src.file,
+        symbol: src.symbol ?? null,
+        lines: [lines[0], lines[1]],
+      });
+    }
+    if (sourceErr) continue;
+
+    const existing = factMap.get(incoming.id);
+    const preservedLinks = existing ? existing.links || [] : [];
+    const mergedLinks = incoming.links !== undefined ? incoming.links : preservedLinks;
+
+    factMap.set(incoming.id, {
+      id: incoming.id,
+      category,
+      statement: incoming.statement,
+      data: incoming.data,
+      links: mergedLinks,
+      sources: normalizedSources,
+      stale: false,
+      stale_reason: null,
+    });
+  }
+
+  // 5. Add explicit / manual cross-repo links
+  for (const linkItem of patch.add_links || []) {
+    const targetFact = factMap.get(linkItem.fact_id);
+    if (!targetFact) {
+      errors.push(`Unknown fact_id in add_links: '${linkItem.fact_id}'`);
+      continue;
+    }
+    targetFact.links = targetFact.links || [];
+    targetFact.links.push({
+      repo: linkItem.repo,
+      target_id: linkItem.target_id,
+      relation: linkItem.relation || 'related_to',
+      origin: linkItem.origin || 'manual',
+    });
+  }
+
+  // 6. Explicit mark_fresh
+  for (const id of patch.mark_fresh || []) {
+    if (fileMap.has(id)) {
+      fileMap.get(id).stale = false;
+    } else if (symbolMap.has(id)) {
+      symbolMap.get(id).stale = false;
+    } else if (factMap.has(id)) {
+      const f = factMap.get(id);
+      f.stale = false;
+      f.stale_reason = null;
+    } else {
+      errors.push(`Unknown ID in mark_fresh: '${id}'`);
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors, index: existingIndex };
+  }
+
+  index.facts = [...factMap.values()];
+  return { ok: true, errors: [], index: canonicalizeIndex(index) };
+}
+
+export function validateIndex(index, { strict = false } = {}) {
+  const errors = [];
+  const warnings = [];
+
+  if (!index || typeof index !== 'object') {
+    return { ok: false, errors: ['Index root must be an object.'], warnings };
+  }
+
+  if (index.version !== '0.1') {
+    errors.push(`Expected index.version '0.1', got '${index.version}'.`);
+  }
+
+  if (!index.repo?.id || !index.repo?.name) {
+    errors.push('index.repo.id and index.repo.name are required.');
+  }
+
+  const fileMap = new Map();
+  for (const file of index.files || []) {
+    if (!file.id?.startsWith('file:')) {
+      errors.push(`Invalid file ID '${file.id}'.`);
+    }
+    if (fileMap.has(file.id)) {
+      errors.push(`Duplicate file ID '${file.id}'.`);
+    }
+    fileMap.set(file.id, file);
+    if (strict && file.stale) {
+      errors.push(`Stale file in strict mode: '${file.id}'.`);
+    }
+  }
+
+  const symbolMap = new Map();
+  for (const sym of index.symbols || []) {
+    if (!sym.id?.startsWith('sym:')) {
+      errors.push(`Invalid symbol ID '${sym.id}'.`);
+    }
+    if (symbolMap.has(sym.id)) {
+      errors.push(`Duplicate symbol ID '${sym.id}'.`);
+    }
+    symbolMap.set(sym.id, sym);
+
+    const parentFile = fileMap.get(sym.file);
+    if (!parentFile) {
+      errors.push(`Symbol '${sym.id}' references missing file '${sym.file}'.`);
+    } else {
+      const [start, end] = sym.lines || [];
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        start < 1 ||
+        end < start ||
+        end > Math.max(1, parentFile.lines)
+      ) {
+        errors.push(
+          `Symbol '${sym.id}' has out-of-bounds lines [${start}, ${end}] (file has ${parentFile.lines} lines).`
+        );
+      }
+    }
+
+    if (strict && sym.stale) {
+      errors.push(`Stale symbol in strict mode: '${sym.id}'.`);
+    }
+  }
+
+  const factIds = new Set();
+  for (const fact of index.facts || []) {
+    if (!FACT_ID_REGEX.test(fact.id || '')) {
+      errors.push(`Invalid fact ID '${fact.id}'.`);
+    }
+    if (factIds.has(fact.id)) {
+      errors.push(`Duplicate fact ID '${fact.id}'.`);
+    }
+    factIds.add(fact.id);
+
+    if (!FACT_CATEGORIES.includes(fact.category)) {
+      errors.push(`${fact.id}: invalid category '${fact.category}'.`);
+    } else if (fact.id && fact.id.split(':')[1] !== fact.category) {
+      errors.push(`${fact.id}: category '${fact.category}' does not match ID prefix.`);
+    }
+
+    if (typeof fact.statement !== 'string' || !fact.statement.trim()) {
+      errors.push(`${fact.id}: non-empty statement is required.`);
+    }
+
+    errors.push(...validateFactDataByCategory(fact.id, fact.category, fact.data));
+
+    if (!Array.isArray(fact.sources) || fact.sources.length === 0) {
+      errors.push(`${fact.id}: at least one source entry is required.`);
+    } else {
+      for (const src of fact.sources) {
+        const srcFile = fileMap.get(src.file);
+        if (!srcFile) {
+          errors.push(`${fact.id}: source references missing file '${src.file}'.`);
+          continue;
+        }
+        if (src.symbol) {
+          const srcSym = symbolMap.get(src.symbol);
+          if (!srcSym) {
+            errors.push(`${fact.id}: source references missing symbol '${src.symbol}'.`);
+          } else if (srcSym.file !== src.file) {
+            errors.push(
+              `${fact.id}: source symbol '${src.symbol}' does not belong to '${src.file}'.`
+            );
+          }
+        }
+        const [sLine, eLine] = src.lines || [];
+        const maxLine = Math.max(1, srcFile.lines);
+        if (
+          !Number.isInteger(sLine) ||
+          !Number.isInteger(eLine) ||
+          sLine < 1 ||
+          eLine < sLine ||
+          eLine > maxLine
+        ) {
+          errors.push(
+            `${fact.id}: source lines [${sLine}, ${eLine}] out of bounds for '${src.file}' (1..${maxLine}).`
+          );
+        }
+      }
+    }
+
+    if (strict && fact.stale) {
+      errors.push(`Stale fact in strict mode: '${fact.id}' (${fact.stale_reason || 'stale'}).`);
+    }
+  }
+
+  if (strict && (index.facts || []).length === 0) {
+    warnings.push('No semantic facts recorded in facts[].');
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+  };
+}
