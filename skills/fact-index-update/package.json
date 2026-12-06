@@ -1,0 +1,14 @@
+{
+  "name": "fact-index-update-skill",
+  "version": "0.1.0",
+  "description": "Self-contained fact-index-update PR sync & cascade skill and Tree-sitter CLI.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "^0.25.3"
+  }
+}

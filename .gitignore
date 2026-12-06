@@ -1,5 +1,7 @@
 node_modules/
 skills/*/node_modules/
+skills/*/package-lock.json
+.github/skills/*/node_modules/
 .DS_Store
 *.log
 .fact_work/

@@ -1,55 +1,61 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const require = createRequire(import.meta.url);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const checkOnly = process.argv.includes('--check');
 
-const SKILL_DIRS = ['skills/code-to-json', 'skills/fact-index-update'];
+const SKILLS = [
+  {
+    dir: 'skills/code-to-json',
+    pkgName: 'code-to-json-skill',
+    description: 'Self-contained code-to-json bootstrap skill and Tree-sitter CLI.',
+  },
+  {
+    dir: 'skills/fact-index-update',
+    pkgName: 'fact-index-update-skill',
+    description: 'Self-contained fact-index-update PR sync & cascade skill and Tree-sitter CLI.',
+  },
+];
 
 const cliSourceDir = path.join(repoRoot, 'packages/fact-cli');
-const webTreeSitterDir = path.dirname(require.resolve('web-tree-sitter'));
-const jsWasmSource = require.resolve('tree-sitter-wasms/out/tree-sitter-javascript.wasm');
+const cliPkg = JSON.parse(fs.readFileSync(path.join(cliSourceDir, 'package.json'), 'utf8'));
 
-function sha256File(filePath) {
-  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+function sha256Buffer(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-function buildCopyManifestForSkill(skillRelDir) {
-  const skillAbs = path.join(repoRoot, skillRelDir);
+function buildSkillPackageJsonContent(skill) {
+  const pkg = {
+    name: skill.pkgName,
+    version: cliPkg.version,
+    description: skill.description,
+    private: true,
+    type: 'module',
+    engines: cliPkg.engines,
+    dependencies: cliPkg.dependencies,
+  };
+  return `${JSON.stringify(pkg, null, 2)}\n`;
+}
+
+function buildManifestForSkill(skill) {
+  const skillAbs = path.join(repoRoot, skill.dir);
   const items = [
     {
-      src: path.join(cliSourceDir, 'fact-cli.mjs'),
+      dest: path.join(skillAbs, 'package.json'),
+      content: Buffer.from(buildSkillPackageJsonContent(skill), 'utf8'),
+      executable: false,
+    },
+    {
       dest: path.join(skillAbs, 'scripts/fact-cli.mjs'),
+      content: fs.readFileSync(path.join(cliSourceDir, 'fact-cli.mjs')),
       executable: true,
     },
     {
-      src: path.join(cliSourceDir, 'schema/fact_index.schema.json'),
       dest: path.join(skillAbs, 'references/fact_index.schema.json'),
-      executable: false,
-    },
-    {
-      src: path.join(webTreeSitterDir, 'tree-sitter.js'),
-      dest: path.join(skillAbs, 'scripts/vendor/tree-sitter.js'),
-      executable: false,
-    },
-    {
-      src: path.join(webTreeSitterDir, 'tree-sitter.wasm'),
-      dest: path.join(skillAbs, 'scripts/vendor/tree-sitter.wasm'),
-      executable: false,
-    },
-    {
-      src: path.join(webTreeSitterDir, 'LICENSE'),
-      dest: path.join(skillAbs, 'scripts/vendor/LICENSE'),
-      executable: false,
-    },
-    {
-      src: jsWasmSource,
-      dest: path.join(skillAbs, 'scripts/vendor/tree-sitter-javascript.wasm'),
+      content: fs.readFileSync(path.join(cliSourceDir, 'schema/fact_index.schema.json')),
       executable: false,
     },
   ];
@@ -58,8 +64,8 @@ function buildCopyManifestForSkill(skillRelDir) {
   for (const entry of fs.readdirSync(libDir).sort()) {
     if (!entry.endsWith('.mjs')) continue;
     items.push({
-      src: path.join(libDir, entry),
       dest: path.join(skillAbs, 'scripts/lib', entry),
+      content: fs.readFileSync(path.join(libDir, entry)),
       executable: false,
     });
   }
@@ -68,26 +74,27 @@ function buildCopyManifestForSkill(skillRelDir) {
 }
 
 const driftErrors = [];
-let copiedCount = 0;
+let syncedCount = 0;
 
-for (const skillRel of SKILL_DIRS) {
-  const manifest = buildCopyManifestForSkill(skillRel);
+for (const skill of SKILLS) {
+  const manifest = buildManifestForSkill(skill);
   for (const item of manifest) {
     if (checkOnly) {
       if (!fs.existsSync(item.dest)) {
         driftErrors.push(`Missing bundled file: ${path.relative(repoRoot, item.dest)}`);
         continue;
       }
-      if (sha256File(item.src) !== sha256File(item.dest)) {
+      const existingBuf = fs.readFileSync(item.dest);
+      if (sha256Buffer(item.content) !== sha256Buffer(existingBuf)) {
         driftErrors.push(`Out-of-sync bundled file: ${path.relative(repoRoot, item.dest)}`);
       }
     } else {
       fs.mkdirSync(path.dirname(item.dest), { recursive: true });
-      fs.copyFileSync(item.src, item.dest);
+      fs.writeFileSync(item.dest, item.content);
       if (item.executable) {
         fs.chmodSync(item.dest, 0o755);
       }
-      copiedCount += 1;
+      syncedCount += 1;
     }
   }
 }
@@ -99,7 +106,5 @@ if (checkOnly) {
   }
   process.stdout.write('All self-contained skill bundles are in sync.\n');
 } else {
-  process.stdout.write(
-    `Built ${SKILL_DIRS.length} self-contained skills (${copiedCount} files synced).\n`
-  );
+  process.stdout.write(`Built ${SKILLS.length} self-contained skills (${syncedCount} files synced).\n`);
 }

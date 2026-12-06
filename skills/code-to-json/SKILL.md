@@ -33,11 +33,17 @@ Read reference specs only as needed:
 
 ## Bootstrap Workflow
 
-### Step 1: Verify CLI Readiness
+### Step 1: Verify CLI & Dependencies
 Resolve `<skill_dir>` to the directory containing this `SKILL.md` and check the CLI:
 
 ```bash
 node <skill_dir>/scripts/fact-cli.mjs --help
+```
+
+Only if Node reports `Cannot find package 'web-tree-sitter'`, install this skill's `package.json` dependencies once:
+
+```bash
+npm install --prefix <skill_dir>
 ```
 
 ### Step 2: Run Deterministic AST & File Scan

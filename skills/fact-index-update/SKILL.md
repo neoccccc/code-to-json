@@ -32,8 +32,21 @@ Read detailed cascade reason codes, JSON Schema, and category `data` rules as ne
 
 ## Incremental Update Workflow
 
+### Step 0: Verify CLI & Dependencies
+Resolve `<skill_dir>` to the directory containing this `SKILL.md` and check the CLI:
+
+```bash
+node <skill_dir>/scripts/fact-cli.mjs --help
+```
+
+Only if Node reports `Cannot find package 'web-tree-sitter'`, install this skill's `package.json` dependencies once:
+
+```bash
+npm install --prefix <skill_dir>
+```
+
 ### Step 1: Synchronize AST & Compute Staleness Cascade
-Resolve `<skill_dir>` to the directory containing this `SKILL.md` and run `sync`:
+Run `sync` against the repository's existing `fact_index.json`:
 
 ```bash
 node <skill_dir>/scripts/fact-cli.mjs sync --repo <repo_root> --index <repo_root>/fact_index.json

@@ -716,19 +716,29 @@ test('body-only helper change stays bounded to 1 hop while cross-repo target_has
   ]);
 });
 
-test('both skills run 100% standalone when copied into an isolated target repo .github/skills/ with zero node_modules', (t) => {
+test('both skills include standalone package.json and run cleanly when copied into an isolated target repo .github/skills/', (t) => {
   const targetRepo = makeTempDir('isolated-github-skills');
   t.after(() => fs.rmSync(targetRepo, { recursive: true, force: true }));
 
-  // Copy ONLY the two skill folders into `<targetRepo>/.github/skills/` (zero node_modules!)
   const ghSkillsDir = path.join(targetRepo, '.github/skills');
+  const destBootstrap = path.join(ghSkillsDir, 'code-to-json');
+  const destUpdate = path.join(ghSkillsDir, 'fact-index-update');
   fs.mkdirSync(ghSkillsDir, { recursive: true });
-  fs.cpSync(path.resolve('skills/code-to-json'), path.join(ghSkillsDir, 'code-to-json'), {
-    recursive: true,
-  });
-  fs.cpSync(path.resolve('skills/fact-index-update'), path.join(ghSkillsDir, 'fact-index-update'), {
-    recursive: true,
-  });
+  fs.cpSync(path.resolve('skills/code-to-json'), destBootstrap, { recursive: true });
+  fs.cpSync(path.resolve('skills/fact-index-update'), destUpdate, { recursive: true });
+
+  // Verify standalone package.json exists in each skill and no vendor folder exists
+  const bootstrapPkg = readJsonFile(path.join(destBootstrap, 'package.json'));
+  const updatePkg = readJsonFile(path.join(destUpdate, 'package.json'));
+  assert.ok(bootstrapPkg.dependencies['web-tree-sitter']);
+  assert.ok(bootstrapPkg.dependencies['tree-sitter-wasms']);
+  assert.ok(updatePkg.dependencies['web-tree-sitter']);
+  assert.equal(fs.existsSync(path.join(destBootstrap, 'scripts/vendor')), false);
+  assert.equal(fs.existsSync(path.join(destUpdate, 'scripts/vendor')), false);
+
+  // Simulate `npm install --prefix <skill>` offline inside sandbox by linking installed packages
+  fs.symlinkSync(path.resolve('node_modules'), path.join(destBootstrap, 'node_modules'));
+  fs.symlinkSync(path.resolve('node_modules'), path.join(destUpdate, 'node_modules'));
 
   writeFiles(targetRepo, {
     'src/worker.js': `export const RETRIES = 3;\nexport function runJob(id) {\n  return { id, retries: RETRIES };\n}\n`,
