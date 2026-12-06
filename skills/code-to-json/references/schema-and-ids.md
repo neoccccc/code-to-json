@@ -27,7 +27,7 @@ Inside a single repository's `fact_index.json`, IDs stay local (`sym:src/a.js#ru
 1. **`snapshot`** — `commit` (git HEAD SHA or `null`), `dirty` (`boolean`), `generated_at` (ISO-8601).
 2. **`repo`** — `id`, `name`, `languages`, `packages` (published/workspace packages in this repo), `dependencies` (external & sibling-repo dependencies, with `resolved_repo` filled by `fact-cli link`), and `scripts` (from `package.json`).
 3. **`files[]`** — Deterministic file inventory sorted by `id`, including `sha256`, `language`, `lines`, `imports` (with `resolved_file` for internal JS imports), `exports`, `env_keys` (`process.env.<KEY>` accesses extracted from AST), `summary`, and `stale`.
-4. **`symbols[]`** — Exhaustive public + internal/private symbol table sorted by `id`, including `exported`, `lines: [start, end]`, `hash` (whitespace-normalized span SHA-256 for shift-tolerant PR updates), `signature`, literal `value` (for constants), `docstring` (verbatim leading comment), `calls` (resolved `sym:` IDs or external callee expressions), `summary`, and `stale`.
+4. **`symbols[]`** — Exhaustive public + internal/private symbol table sorted by `id`, including `exported`, `lines: [start, end]`, `hash` (whitespace-normalized span SHA-256 for shift-tolerant PR updates), `signature`, literal `value` (for constants), `docstring` (verbatim leading comment), `calls` (resolved `sym:` IDs or external callee expressions), `refs` (resolved `sym:` IDs of imported/top-level constants, variables, functions, and base classes referenced inside the symbol's AST), `summary`, and `stale`.
 5. **`facts[]`** — Concrete, source-anchored codebase truths sorted by `id`.
 
 ---

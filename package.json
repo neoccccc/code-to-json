@@ -4,13 +4,13 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "skills/code-to-json"
+    "packages/fact-cli"
   ],
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "cli": "node skills/code-to-json/scripts/fact-cli.mjs"
+    "cli": "node packages/fact-cli/fact-cli.mjs"
   }
 }

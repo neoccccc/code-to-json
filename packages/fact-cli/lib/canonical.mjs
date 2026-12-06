@@ -71,6 +71,53 @@ function sortObjectKeysDeep(value) {
   return value;
 }
 
+/**
+ * Deterministic content hash of a fact's semantic payload (`statement` + `data`),
+ * used to detect whether updating Fact A actually changed its contract/values
+ * and whether a linked cross-repo target fact changed.
+ */
+export function hashFactContent(fact) {
+  const payload = JSON.stringify({
+    statement: fact.statement || '',
+    data: sortObjectKeysDeep(fact.data || {}),
+  });
+  return sha256Text(payload);
+}
+
+/**
+ * Extracts all embedded `file:...`, `sym:...`, and `fact:...` IDs referenced
+ * anywhere inside a `fact.data` value tree.
+ */
+export function extractEmbeddedIdsFromData(value) {
+  const files = new Set();
+  const symbols = new Set();
+  const facts = new Set();
+
+  function walk(node) {
+    if (typeof node === 'string') {
+      const trimmed = node.trim();
+      if (trimmed.startsWith('file:')) files.add(trimmed);
+      else if (trimmed.startsWith('sym:')) symbols.add(trimmed);
+      else if (trimmed.startsWith('fact:')) facts.add(trimmed);
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (node && typeof node === 'object') {
+      for (const v of Object.values(node)) walk(v);
+    }
+  }
+
+  walk(value);
+  return {
+    files: [...files],
+    symbols: [...symbols],
+    facts: [...facts],
+  };
+}
+
 function canonicalizeFile(file) {
   const imports = [...(file.imports || [])]
     .map((imp) => ({
@@ -108,6 +155,7 @@ function canonicalizeSymbol(sym) {
     value: sym.value !== undefined ? sym.value : null,
     docstring: sym.docstring ?? null,
     calls: uniqueSorted(sym.calls || []),
+    refs: uniqueSorted(sym.refs || []),
     summary: sym.summary ?? null,
     stale: Boolean(sym.stale),
   };
@@ -120,6 +168,7 @@ function canonicalizeFact(fact) {
       target_id: lnk.target_id,
       relation: lnk.relation,
       origin: lnk.origin || 'linked',
+      target_hash: lnk.target_hash ?? null,
     }))
     .sort((a, b) =>
       compareStrings(

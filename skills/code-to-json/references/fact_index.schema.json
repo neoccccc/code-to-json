@@ -130,6 +130,7 @@
           "value",
           "docstring",
           "calls",
+          "refs",
           "summary",
           "stale"
         ],
@@ -167,6 +168,7 @@
           "value": { "type": ["string", "number", "boolean", "null"] },
           "docstring": { "type": ["string", "null"] },
           "calls": { "type": "array", "items": { "type": "string" } },
+          "refs": { "type": "array", "items": { "type": "string" } },
           "summary": { "type": ["string", "null"] },
           "stale": { "type": "boolean" }
         }
@@ -215,12 +217,13 @@
             "items": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["repo", "target_id", "relation", "origin"],
+              "required": ["repo", "target_id", "relation", "origin", "target_hash"],
               "properties": {
                 "repo": { "type": "string", "minLength": 1 },
                 "target_id": { "type": "string", "minLength": 1 },
                 "relation": { "type": "string", "minLength": 1 },
-                "origin": { "type": "string", "enum": ["linked", "manual"] }
+                "origin": { "type": "string", "enum": ["linked", "manual"] },
+                "target_hash": { "type": ["string", "null"] }
               }
             }
           },

@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   INDEX_VERSION,
   canonicalizeIndex,
+  extractEmbeddedIdsFromData,
   makeFileId,
   sha256Buffer,
   toPosixPath,
@@ -264,11 +265,55 @@ function resolveRelativeImport(importerPosixPath, specSource, knownRelFilesSet) 
   return null;
 }
 
-function resolveSymbolCalls(parsedByFile, knownRelFilesSet) {
-  // Build lookup tables per fileId:
-  // - exportedByName: Map<name, symId>
-  // - allByQualified: Map<qualifiedName, symId>
-  // - topLevelByName: Map<name, symId>
+function resolveRawItemToSymbolId(raw, sym, relPath, parsed, selfLookup, fileSymbolLookup, knownRelFilesSet) {
+  if (raw.type === 'this_member' && sym.enclosingClass) {
+    const targetQual = `${sym.enclosingClass}.${raw.name}`;
+    return selfLookup?.allByQualified.get(targetQual) || null;
+  }
+
+  if (raw.type === 'ident' || raw.type === 'new_ident') {
+    const nestedQual = `${sym.qualified_name}.${raw.name}`;
+    if (selfLookup?.allByQualified.has(nestedQual)) {
+      return selfLookup.allByQualified.get(nestedQual);
+    }
+    if (selfLookup?.topLevelByName.has(raw.name)) {
+      return selfLookup.topLevelByName.get(raw.name);
+    }
+    const binding = parsed.localImportBindings.get(raw.name);
+    if (binding) {
+      const targetFileId = resolveRelativeImport(relPath, binding.source, knownRelFilesSet);
+      if (targetFileId && fileSymbolLookup.has(targetFileId)) {
+        const targetLookup = fileSymbolLookup.get(targetFileId);
+        return (
+          targetLookup.exportedByName.get(binding.importedName) ||
+          targetLookup.topLevelByName.get(binding.importedName) ||
+          null
+        );
+      }
+    }
+    return null;
+  }
+
+  if (raw.type === 'member' || raw.type === 'new_member') {
+    const binding = parsed.localImportBindings.get(raw.object);
+    if (binding) {
+      const targetFileId = resolveRelativeImport(relPath, binding.source, knownRelFilesSet);
+      if (targetFileId && fileSymbolLookup.has(targetFileId)) {
+        const targetLookup = fileSymbolLookup.get(targetFileId);
+        return (
+          targetLookup.exportedByName.get(raw.property) ||
+          targetLookup.topLevelByName.get(raw.property) ||
+          null
+        );
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function resolveSymbolCallsAndRefs(parsedByFile, knownRelFilesSet) {
   const fileSymbolLookup = new Map();
 
   for (const [relPath, parsed] of parsedByFile.entries()) {
@@ -298,74 +343,47 @@ function resolveSymbolCalls(parsedByFile, knownRelFilesSet) {
 
     for (const sym of parsed.rawSymbols) {
       const resolvedCalls = [];
-
       for (const raw of sym.rawCalls) {
-        if (raw.type === 'this_member' && sym.enclosingClass) {
-          const targetQual = `${sym.enclosingClass}.${raw.name}`;
-          const hit = selfLookup?.allByQualified.get(targetQual);
-          resolvedCalls.push(hit || `this.${raw.name}`);
-          continue;
-        }
-
-        if (raw.type === 'ident' || raw.type === 'new_ident') {
-          const isNew = raw.type === 'new_ident';
-          // 1. Check nested scope first (e.g. helper declared inside this function)
-          const nestedQual = `${sym.qualified_name}.${raw.name}`;
-          if (selfLookup?.allByQualified.has(nestedQual)) {
-            resolvedCalls.push(selfLookup.allByQualified.get(nestedQual));
-            continue;
-          }
-          // 2. Check top-level symbol in same file
-          if (selfLookup?.topLevelByName.has(raw.name)) {
-            resolvedCalls.push(selfLookup.topLevelByName.get(raw.name));
-            continue;
-          }
-          // 3. Check imported binding
-          const binding = parsed.localImportBindings.get(raw.name);
-          if (binding) {
-            const targetFileId = resolveRelativeImport(relPath, binding.source, knownRelFilesSet);
-            if (targetFileId && fileSymbolLookup.has(targetFileId)) {
-              const targetLookup = fileSymbolLookup.get(targetFileId);
-              const targetSym =
-                targetLookup.exportedByName.get(binding.importedName) ||
-                targetLookup.topLevelByName.get(binding.importedName);
-              if (targetSym) {
-                resolvedCalls.push(targetSym);
-                continue;
-              }
-            }
-          }
-          resolvedCalls.push(isNew ? `new ${raw.name}` : raw.name);
-          continue;
-        }
-
-        if (raw.type === 'member' || raw.type === 'new_member') {
-          const isNew = raw.type === 'new_member';
-          const binding = parsed.localImportBindings.get(raw.object);
-          if (binding) {
-            const targetFileId = resolveRelativeImport(relPath, binding.source, knownRelFilesSet);
-            if (targetFileId && fileSymbolLookup.has(targetFileId)) {
-              const targetLookup = fileSymbolLookup.get(targetFileId);
-              const targetSym =
-                targetLookup.exportedByName.get(raw.property) ||
-                targetLookup.topLevelByName.get(raw.property);
-              if (targetSym) {
-                resolvedCalls.push(targetSym);
-                continue;
-              }
-            }
-          }
+        const symHit = resolveRawItemToSymbolId(
+          raw,
+          sym,
+          relPath,
+          parsed,
+          selfLookup,
+          fileSymbolLookup,
+          knownRelFilesSet
+        );
+        if (symHit) {
+          resolvedCalls.push(symHit);
+        } else if (raw.type === 'this_member') {
+          resolvedCalls.push(`this.${raw.name}`);
+        } else if (raw.type === 'ident' || raw.type === 'new_ident') {
+          resolvedCalls.push(raw.type === 'new_ident' ? `new ${raw.name}` : raw.name);
+        } else if (raw.type === 'member' || raw.type === 'new_member') {
           const text = `${raw.object}.${raw.property}`;
-          resolvedCalls.push(isNew ? `new ${text}` : text);
-          continue;
-        }
-
-        if (raw.type === 'external' && raw.text) {
+          resolvedCalls.push(raw.type === 'new_member' ? `new ${text}` : text);
+        } else if (raw.type === 'external' && raw.text) {
           resolvedCalls.push(raw.text);
         }
       }
-
       sym.calls = uniqueSorted(resolvedCalls);
+
+      const resolvedRefs = [];
+      for (const raw of sym.rawRefs || []) {
+        const symHit = resolveRawItemToSymbolId(
+          raw,
+          sym,
+          relPath,
+          parsed,
+          selfLookup,
+          fileSymbolLookup,
+          knownRelFilesSet
+        );
+        if (symHit && symHit !== sym.id) {
+          resolvedRefs.push(symHit);
+        }
+      }
+      sym.refs = uniqueSorted(resolvedRefs);
     }
   }
 }
@@ -468,7 +486,7 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
     }
   }
 
-  resolveSymbolCalls(parsedJsByFile, knownRelSet);
+  resolveSymbolCallsAndRefs(parsedJsByFile, knownRelSet);
 
   const symbols = [];
   for (const parsed of parsedJsByFile.values()) {
@@ -486,6 +504,7 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
         value: sym.value,
         docstring: sym.docstring,
         calls: sym.calls || [],
+        refs: sym.refs || [],
         summary: null,
         stale: false,
       });
@@ -595,6 +614,8 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
   const oldSymbolRenameMap = new Map(); // old symId -> new symId (when file renamed)
   const addedSymbols = [];
   const modifiedSymbols = [];
+  const contractChangedSymbols = new Set();
+  const bodyOnlyChangedSymbols = new Set();
   const shiftedUnchangedSymbols = [];
 
   for (const sym of fresh.symbols) {
@@ -623,7 +644,7 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
       continue;
     }
 
-    // 2. Same qualified_name + kind, but hash changed -> modified body/signature!
+    // 2. Same qualified_name + kind, but hash changed -> classify contract/value vs body-only change!
     const modifiedMatch = oldList.find(
       (oldSym) => oldSym.qualified_name === sym.qualified_name && oldSym.kind === sym.kind
     );
@@ -633,6 +654,16 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
       modifiedSymbols.push(sym.id);
       if (modifiedMatch.id !== sym.id) {
         oldSymbolRenameMap.set(modifiedMatch.id, sym.id);
+      }
+      const contractChanged =
+        modifiedMatch.signature !== sym.signature ||
+        Boolean(modifiedMatch.exported) !== Boolean(sym.exported) ||
+        modifiedMatch.value !== sym.value ||
+        modifiedMatch.kind !== sym.kind;
+      if (contractChanged) {
+        contractChangedSymbols.add(sym.id);
+      } else {
+        bodyOnlyChangedSymbols.add(sym.id);
       }
       continue;
     }
@@ -646,16 +677,110 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
   const deletedSymbols = (existingIndex.symbols || [])
     .filter((s) => !freshSymbolById.has(s.id) && !oldSymbolRenameMap.has(s.id))
     .map((s) => s.id);
+  const deletedSymbolSet = new Set(deletedSymbols);
+
+  // Build deterministic reverse AST symbol dependency graph (`targetSym -> Set<callerOrReaderSym>`)
+  // combining both `calls` and `refs` from Tree-sitter AST!
+  const reverseSymDeps = new Map();
+  const addReverseEdge = (targetSymId, dependentSymId) => {
+    if (!targetSymId?.startsWith('sym:') || targetSymId === dependentSymId) return;
+    if (!reverseSymDeps.has(targetSymId)) {
+      reverseSymDeps.set(targetSymId, new Set());
+    }
+    reverseSymDeps.get(targetSymId).add(dependentSymId);
+  };
+
+  for (const sym of fresh.symbols) {
+    for (const target of [...(sym.calls || []), ...(sym.refs || [])]) {
+      addReverseEdge(target, sym.id);
+    }
+  }
+  // Include previous edges into deleted symbols so unedited callers still detect broken deleted dependencies
+  for (const oldSym of existingIndex.symbols || []) {
+    const mappedCaller = oldSymbolRenameMap.get(oldSym.id) || oldSym.id;
+    if (!freshSymbolById.has(mappedCaller)) continue;
+    for (const target of [...(oldSym.calls || []), ...(oldSym.refs || [])]) {
+      if (deletedSymbolSet.has(target)) {
+        addReverseEdge(target, mappedCaller);
+      }
+    }
+  }
+
+  // Propagate AST impact:
+  // - Deleted & contract/value-changed symbols cascade transitively across AST refs/calls
+  // - Body-only changes propagate 1 hop to direct callers/readers (avoiding utility logger explosion)
+  const astCascadeReasonBySym = new Map(); // symId -> Set<reason>
+  const addSymCascadeReason = (symId, reason) => {
+    if (!astCascadeReasonBySym.has(symId)) {
+      astCascadeReasonBySym.set(symId, new Set());
+    }
+    astCascadeReasonBySym.get(symId).add(reason);
+  };
+
+  const transitiveSeeds = [...deletedSymbols, ...contractChangedSymbols];
+  for (const rootId of transitiveSeeds) {
+    const visited = new Set([rootId]);
+    const queue = [rootId];
+    const prefix = deletedSymbolSet.has(rootId) ? 'deleted_upstream_symbol' : 'upstream_symbol_changed';
+    while (queue.length > 0) {
+      const curr = queue.shift();
+      for (const depSym of reverseSymDeps.get(curr) || []) {
+        if (visited.has(depSym)) continue;
+        visited.add(depSym);
+        addSymCascadeReason(depSym, `${prefix}:${rootId}->${depSym}`);
+        queue.push(depSym);
+      }
+    }
+  }
+
+  for (const bodySym of bodyOnlyChangedSymbols) {
+    for (const directCaller of reverseSymDeps.get(bodySym) || []) {
+      addSymCascadeReason(directCaller, `callee_body_changed:${bodySym}->${directCaller}`);
+    }
+  }
+
+  function migrateRenamedIdsInValue(val) {
+    if (typeof val === 'string') {
+      if (renameOldIdToNewId.has(val)) return renameOldIdToNewId.get(val);
+      if (oldSymbolRenameMap.has(val)) return oldSymbolRenameMap.get(val);
+      return val;
+    }
+    if (Array.isArray(val)) return val.map(migrateRenamedIdsInValue);
+    if (val && typeof val === 'object') {
+      const out = {};
+      for (const [k, v] of Object.entries(val)) {
+        out[k] = migrateRenamedIdsInValue(v);
+      }
+      return out;
+    }
+    return val;
+  }
 
   const modifiedFileSet = new Set(modifiedFiles);
-  const staleFacts = [];
+  const modifiedSymSet = new Set(modifiedSymbols);
 
-  // Update & check staleness on existing facts
+  // Pass 1: Direct & AST-cascaded code -> fact invalidation (checking both `sources` and embedded IDs in `data`)
   const syncedFacts = (existingIndex.facts || []).map((origFact) => {
     const fact = structuredClone(origFact);
+    fact.data = migrateRenamedIdsInValue(fact.data);
     const reasons = [];
 
-    // Migrate renamed file/symbol IDs in sources + shift source lines if tied to an unchanged shifted symbol
+    const checkSymbolImpact = (symId) => {
+      const currentSym = freshSymbolById.get(symId);
+      if (!currentSym) {
+        reasons.push(`deleted_symbol:${symId}`);
+        return;
+      }
+      if (modifiedSymSet.has(symId)) {
+        reasons.push(`modified_symbol:${symId}`);
+      }
+      if (astCascadeReasonBySym.has(symId)) {
+        for (const r of astCascadeReasonBySym.get(symId)) {
+          reasons.push(r);
+        }
+      }
+    };
+
     for (const src of fact.sources || []) {
       if (renameOldIdToNewId.has(src.file)) {
         src.file = renameOldIdToNewId.get(src.file);
@@ -670,14 +795,9 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
       }
 
       if (src.symbol) {
+        checkSymbolImpact(src.symbol);
         const currentSym = freshSymbolById.get(src.symbol);
-        if (!currentSym) {
-          reasons.push(`deleted_symbol:${src.symbol}`);
-        } else if (currentSym.stale) {
-          reasons.push(`modified_symbol:${src.symbol}`);
-          src.lines = [...currentSym.lines];
-        } else {
-          // Symbol code is unchanged — keep source lines synced with any shift!
+        if (currentSym) {
           src.lines = [...currentSym.lines];
         }
       } else if (modifiedFileSet.has(src.file)) {
@@ -685,15 +805,69 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
       }
     }
 
+    const embedded = extractEmbeddedIdsFromData(fact.data);
+    for (const fId of embedded.files) {
+      if (!freshFileIdsSet.has(fId)) {
+        reasons.push(`deleted_file:${fId}`);
+      } else if (modifiedFileSet.has(fId)) {
+        reasons.push(`modified_file:${fId}`);
+      }
+    }
+    for (const sId of embedded.symbols) {
+      checkSymbolImpact(sId);
+    }
+
     if (reasons.length > 0) {
       fact.stale = true;
       fact.stale_reason = uniqueSorted(reasons).join(', ');
-      staleFacts.push(fact.id);
     }
 
     return fact;
   });
 
+  // Pass 2: Fact -> Fact transitive BFS via `fact:...` references in `fact.data`
+  const factById = new Map(syncedFacts.map((f) => [f.id, f]));
+  const reverseFactDeps = new Map(); // upstreamFactId -> Set<downstreamFactId>
+  for (const fact of syncedFacts) {
+    const embeddedFacts = extractEmbeddedIdsFromData(fact.data).facts;
+    for (const upFactId of embeddedFacts) {
+      if (upFactId === fact.id) continue;
+      if (!factById.has(upFactId)) {
+        fact.stale = true;
+        const prev = fact.stale_reason ? `${fact.stale_reason}, ` : '';
+        fact.stale_reason = uniqueSorted(
+          `${prev}deleted_fact:${upFactId}`.split(', ').filter(Boolean)
+        ).join(', ');
+        continue;
+      }
+      if (!reverseFactDeps.has(upFactId)) {
+        reverseFactDeps.set(upFactId, new Set());
+      }
+      reverseFactDeps.get(upFactId).add(fact.id);
+    }
+  }
+
+  const staleQueue = syncedFacts.filter((f) => f.stale).map((f) => f.id);
+  const visitedStaleFacts = new Set(staleQueue);
+  while (staleQueue.length > 0) {
+    const currFactId = staleQueue.shift();
+    for (const depFactId of reverseFactDeps.get(currFactId) || []) {
+      const depFact = factById.get(depFactId);
+      if (!depFact) continue;
+      const newReason = `upstream_fact_stale:${currFactId}`;
+      const mergedReasons = uniqueSorted(
+        [...(depFact.stale_reason ? depFact.stale_reason.split(', ') : []), newReason].filter(Boolean)
+      );
+      depFact.stale = true;
+      depFact.stale_reason = mergedReasons.join(', ');
+      if (!visitedStaleFacts.has(depFactId)) {
+        visitedStaleFacts.add(depFactId);
+        staleQueue.push(depFactId);
+      }
+    }
+  }
+
+  const staleFacts = syncedFacts.filter((f) => f.stale).map((f) => f.id);
   fresh.facts = syncedFacts;
 
   return {

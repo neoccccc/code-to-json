@@ -342,12 +342,64 @@ function collectImportsExportsAndEnv(rootNode) {
   };
 }
 
+function isSeparateSymbolBoundary(node) {
+  if (
+    node.type === 'function_declaration' ||
+    node.type === 'generator_function_declaration' ||
+    node.type === 'class_declaration' ||
+    node.type === 'method_definition'
+  ) {
+    return true;
+  }
+  if (node.type === 'field_definition') {
+    const valNode = node.childForFieldName('value');
+    return Boolean(valNode && FUNCTION_LIKE_NODES.has(valNode.type));
+  }
+  if (FUNCTION_LIKE_NODES.has(node.type) || node.type === 'class') {
+    const p = node.parent;
+    if (p?.type === 'variable_declarator' && p.childForFieldName('name')?.type === 'identifier') {
+      return true;
+    }
+    if (p?.type === 'field_definition') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectPatternBindings(patternNode, targetSet) {
+  if (!patternNode) return;
+  if (patternNode.type === 'identifier' || patternNode.type === 'shorthand_property_identifier_pattern') {
+    targetSet.add(patternNode.text);
+    return;
+  }
+  if (patternNode.type === 'assignment_pattern' || patternNode.type === 'object_assignment_pattern') {
+    collectPatternBindings(patternNode.childForFieldName('left'), targetSet);
+    return;
+  }
+  if (patternNode.type === 'pair_pattern') {
+    collectPatternBindings(patternNode.childForFieldName('value'), targetSet);
+    return;
+  }
+  if (patternNode.type === 'rest_pattern') {
+    for (const c of patternNode.namedChildren) collectPatternBindings(c, targetSet);
+    return;
+  }
+  if (
+    patternNode.type === 'object_pattern' ||
+    patternNode.type === 'array_pattern' ||
+    patternNode.type === 'formal_parameters'
+  ) {
+    for (const c of patternNode.namedChildren) collectPatternBindings(c, targetSet);
+  }
+}
+
 function collectRawCallsInBody(bodyNode) {
   if (!bodyNode) return [];
   const rawCalls = [];
 
   function walk(node, isRoot) {
-    if (!isRoot && SCOPE_BOUNDARY_NODES.has(node.type)) {
+    if (!isRoot && isSeparateSymbolBoundary(node)) {
       return;
     }
 
@@ -390,6 +442,186 @@ function collectRawCallsInBody(bodyNode) {
 
   walk(bodyNode, true);
   return rawCalls;
+}
+
+const JS_GLOBAL_BUILTINS = new Set([
+  'undefined',
+  'NaN',
+  'Infinity',
+  'globalThis',
+  'process',
+  'console',
+  'Buffer',
+  'Object',
+  'Array',
+  'String',
+  'Number',
+  'Boolean',
+  'Symbol',
+  'BigInt',
+  'Math',
+  'Date',
+  'RegExp',
+  'Error',
+  'TypeError',
+  'RangeError',
+  'SyntaxError',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Promise',
+  'JSON',
+  'URL',
+  'URLSearchParams',
+  'setTimeout',
+  'clearTimeout',
+  'setInterval',
+  'clearInterval',
+  'fetch',
+  'require',
+  'module',
+  'exports',
+  'arguments',
+]);
+
+/**
+ * Extracts AST symbol references (constants, variables, functions passed as values,
+ * base classes in `extends`, default parameter expressions) while respecting local variable shadowing.
+ */
+function collectRawRefsInSymbol(spanNode, bodyNode) {
+  const rawRefs = [];
+
+  // For classes, scan only `class_heritage` (`extends BaseClass`) so methods own their own refs
+  if (spanNode.type === 'class_declaration' || spanNode.type === 'class') {
+    const heritage = spanNode.namedChildren.find((c) => c.type === 'class_heritage');
+    if (heritage) {
+      walkExpr(heritage, new Set(), true);
+    }
+    return rawRefs;
+  }
+
+  function extendLocalsForScope(scopeNode, parentLocals) {
+    const locals = new Set(parentLocals);
+    if (scopeNode.type === 'variable_declarator') {
+      collectPatternBindings(scopeNode.childForFieldName('name'), locals);
+      const val = scopeNode.childForFieldName('value');
+      if (val && FUNCTION_LIKE_NODES.has(val.type)) {
+        collectPatternBindings(val.childForFieldName('parameters'), locals);
+        collectPatternBindings(val.childForFieldName('parameter'), locals);
+      }
+    } else {
+      collectPatternBindings(scopeNode.childForFieldName('parameters'), locals);
+      collectPatternBindings(scopeNode.childForFieldName('parameter'), locals);
+    }
+
+    // Collect block-level declarations directly inside body without descending into separate symbols
+    function scanBlockDecls(n, isRoot) {
+      if (!isRoot && isSeparateSymbolBoundary(n)) return;
+      if (n.type === 'variable_declarator') {
+        collectPatternBindings(n.childForFieldName('name'), locals);
+      } else if (n.type === 'catch_clause') {
+        collectPatternBindings(n.childForFieldName('parameter'), locals);
+      }
+      for (const c of n.namedChildren) {
+        if (FUNCTION_LIKE_NODES.has(c.type) && !isSeparateSymbolBoundary(c)) continue;
+        scanBlockDecls(c, false);
+      }
+    }
+    scanBlockDecls(scopeNode, true);
+    return locals;
+  }
+
+  function walkDefaultParamValues(paramsNode, locals) {
+    if (!paramsNode) return;
+    for (const child of paramsNode.namedChildren) {
+      if (child.type === 'assignment_pattern' || child.type === 'object_assignment_pattern') {
+        walkExpr(child.childForFieldName('right'), locals, false);
+      } else {
+        walkDefaultParamValues(child, locals);
+      }
+    }
+  }
+
+  function walkExpr(node, locals, isRoot) {
+    if (!node) return;
+    if (!isRoot && isSeparateSymbolBoundary(node)) {
+      // Still capture the declared child symbol name if declared inside this scope? No, child is its own symbol.
+      return;
+    }
+
+    // Inline callback (e.g. `.map(x => x * FACTOR)`): extend locals with callback params!
+    if (!isRoot && FUNCTION_LIKE_NODES.has(node.type)) {
+      const innerLocals = extendLocalsForScope(node, locals);
+      walkDefaultParamValues(node.childForFieldName('parameters'), locals);
+      walkExpr(node.childForFieldName('body'), innerLocals, false);
+      return;
+    }
+
+    if (node.type === 'variable_declarator') {
+      // Only walk RHS value, skip LHS binding pattern (except default values inside destructuring!)
+      walkDefaultParamValues(node.childForFieldName('name'), locals);
+      walkExpr(node.childForFieldName('value'), locals, false);
+      return;
+    }
+
+    if (node.type === 'member_expression') {
+      const obj = node.childForFieldName('object');
+      const prop = node.childForFieldName('property');
+      if (obj?.type === 'this' && prop?.text) {
+        rawRefs.push({ type: 'this_member', name: prop.text });
+        return;
+      }
+      if (obj?.type === 'identifier' && prop?.text && !locals.has(obj.text) && !JS_GLOBAL_BUILTINS.has(obj.text)) {
+        rawRefs.push({ type: 'member', object: obj.text, property: prop.text });
+        rawRefs.push({ type: 'ident', name: obj.text });
+        return;
+      }
+      walkExpr(obj, locals, false);
+      return;
+    }
+
+    if (node.type === 'pair') {
+      const keyNode = node.childForFieldName('key');
+      if (keyNode?.type === 'computed_property_name') {
+        walkExpr(keyNode, locals, false);
+      }
+      walkExpr(node.childForFieldName('value'), locals, false);
+      return;
+    }
+
+    if (node.type === 'shorthand_property_identifier') {
+      const name = node.text;
+      if (!locals.has(name) && !JS_GLOBAL_BUILTINS.has(name)) {
+        rawRefs.push({ type: 'ident', name });
+      }
+      return;
+    }
+
+    if (node.type === 'identifier') {
+      const name = node.text;
+      if (!locals.has(name) && !JS_GLOBAL_BUILTINS.has(name)) {
+        rawRefs.push({ type: 'ident', name });
+      }
+      return;
+    }
+
+    for (const child of node.namedChildren) {
+      walkExpr(child, locals, false);
+    }
+  }
+
+  const rootLocals = extendLocalsForScope(spanNode, new Set());
+  // Walk default parameter initializers (`function f(x = DEFAULT_X)`)
+  const paramsNode =
+    spanNode.childForFieldName('parameters') ||
+    spanNode.childForFieldName('value')?.childForFieldName?.('parameters');
+  walkDefaultParamValues(paramsNode, rootLocals);
+
+  if (bodyNode) {
+    walkExpr(bodyNode, rootLocals, true);
+  }
+  return rawRefs;
 }
 
 export async function parseJavaScriptFile(posixRelPath, sourceText) {
@@ -437,6 +669,7 @@ export async function parseJavaScriptFile(posixRelPath, sourceText) {
       value,
       docstring: extractLeadingDocstring(docNode || spanNode),
       rawCalls: collectRawCallsInBody(bodyNode),
+      rawRefs: collectRawRefsInSymbol(spanNode, bodyNode),
       enclosingClass,
     });
   }

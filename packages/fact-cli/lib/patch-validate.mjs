@@ -2,6 +2,9 @@ import {
   FACT_CATEGORIES,
   FACT_ID_REGEX,
   canonicalizeIndex,
+  extractEmbeddedIdsFromData,
+  hashFactContent,
+  uniqueSorted,
 } from './canonical.mjs';
 
 function isPlainNonEmptyObject(val) {
@@ -107,10 +110,18 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
   const fileMap = new Map((index.files || []).map((f) => [f.id, f]));
   const symbolMap = new Map((index.symbols || []).map((s) => [s.id, s]));
   const factMap = new Map((index.facts || []).map((f) => [f.id, f]));
+  const oldFactHashes = new Map(
+    (existingIndex.facts || []).map((f) => [f.id, hashFactContent(f)])
+  );
+  const changedOrDeletedFactIds = new Set();
+  const explicitlyReviewedFactIds = new Set();
 
   // 1. Delete obsolete facts first
   for (const delId of patch.delete_facts || []) {
-    factMap.delete(delId);
+    if (factMap.has(delId)) {
+      factMap.delete(delId);
+      changedOrDeletedFactIds.add(delId);
+    }
   }
 
   // 2. File summaries
@@ -217,7 +228,7 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
     const preservedLinks = existing ? existing.links || [] : [];
     const mergedLinks = incoming.links !== undefined ? incoming.links : preservedLinks;
 
-    factMap.set(incoming.id, {
+    const nextFact = {
       id: incoming.id,
       category,
       statement: incoming.statement,
@@ -226,7 +237,13 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
       sources: normalizedSources,
       stale: false,
       stale_reason: null,
-    });
+    };
+
+    if (oldFactHashes.has(incoming.id) && oldFactHashes.get(incoming.id) !== hashFactContent(nextFact)) {
+      changedOrDeletedFactIds.add(incoming.id);
+    }
+    explicitlyReviewedFactIds.add(incoming.id);
+    factMap.set(incoming.id, nextFact);
   }
 
   // 5. Add explicit / manual cross-repo links
@@ -242,6 +259,7 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
       target_id: linkItem.target_id,
       relation: linkItem.relation || 'related_to',
       origin: linkItem.origin || 'manual',
+      target_hash: linkItem.target_hash ?? null,
     });
   }
 
@@ -255,13 +273,75 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
       const f = factMap.get(id);
       f.stale = false;
       f.stale_reason = null;
+      explicitlyReviewedFactIds.add(id);
     } else {
       errors.push(`Unknown ID in mark_fresh: '${id}'`);
     }
   }
 
+  // 7. Validate embedded `file:`, `sym:`, `fact:` references inside `fact.data` across upserted facts
+  for (const factId of explicitlyReviewedFactIds) {
+    const f = factMap.get(factId);
+    if (!f) continue;
+    const embedded = extractEmbeddedIdsFromData(f.data);
+    for (const fRef of embedded.files) {
+      if (!fileMap.has(fRef)) {
+        errors.push(`${f.id}: fact.data references unknown file '${fRef}'.`);
+      }
+    }
+    for (const sRef of embedded.symbols) {
+      if (!symbolMap.has(sRef)) {
+        errors.push(`${f.id}: fact.data references unknown symbol '${sRef}'.`);
+      }
+    }
+    for (const factRef of embedded.facts) {
+      if (!factMap.has(factRef)) {
+        errors.push(`${f.id}: fact.data references unknown fact '${factRef}'.`);
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return { ok: false, errors, index: existingIndex };
+  }
+
+  // 8. Deterministic cascade safety net: if Fact A was deleted or changed its `{statement, data}`,
+  // cascade `stale: true` to any downstream Fact B whose `data` references Fact A (unless Fact B was also updated/reviewed in this patch).
+  if (changedOrDeletedFactIds.size > 0) {
+    const reverseFactDeps = new Map();
+    for (const f of factMap.values()) {
+      for (const upId of extractEmbeddedIdsFromData(f.data).facts) {
+        if (upId === f.id) continue;
+        if (!reverseFactDeps.has(upId)) {
+          reverseFactDeps.set(upId, new Set());
+        }
+        reverseFactDeps.get(upId).add(f.id);
+      }
+    }
+
+    const queue = [...changedOrDeletedFactIds];
+    const seen = new Set(queue);
+    while (queue.length > 0) {
+      const currId = queue.shift();
+      for (const depId of reverseFactDeps.get(currId) || []) {
+        const depFact = factMap.get(depId);
+        if (!depFact) continue;
+        if (!explicitlyReviewedFactIds.has(depId)) {
+          const reasonTag = factMap.has(currId)
+            ? `upstream_fact_updated:${currId}`
+            : `deleted_fact:${currId}`;
+          const merged = uniqueSorted(
+            [...(depFact.stale_reason ? depFact.stale_reason.split(', ') : []), reasonTag].filter(Boolean)
+          );
+          depFact.stale = true;
+          depFact.stale_reason = merged.join(', ');
+        }
+        if (!seen.has(depId)) {
+          seen.add(depId);
+          queue.push(depId);
+        }
+      }
+    }
   }
 
   index.facts = [...factMap.values()];
@@ -390,6 +470,25 @@ export function validateIndex(index, { strict = false } = {}) {
 
     if (strict && fact.stale) {
       errors.push(`Stale fact in strict mode: '${fact.id}' (${fact.stale_reason || 'stale'}).`);
+    }
+  }
+
+  for (const fact of index.facts || []) {
+    const embedded = extractEmbeddedIdsFromData(fact.data);
+    for (const fRef of embedded.files) {
+      if (!fileMap.has(fRef)) {
+        errors.push(`${fact.id}: fact.data references missing file '${fRef}'.`);
+      }
+    }
+    for (const sRef of embedded.symbols) {
+      if (!symbolMap.has(sRef)) {
+        errors.push(`${fact.id}: fact.data references missing symbol '${sRef}'.`);
+      }
+    }
+    for (const factRef of embedded.facts) {
+      if (!factIds.has(factRef)) {
+        errors.push(`${fact.id}: fact.data references missing fact '${factRef}'.`);
+      }
     }
   }
 

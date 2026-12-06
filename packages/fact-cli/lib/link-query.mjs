@@ -1,5 +1,12 @@
 import path from 'node:path';
-import { FACT_CATEGORIES, canonicalizeIndex, compareStrings } from './canonical.mjs';
+import {
+  FACT_CATEGORIES,
+  canonicalizeIndex,
+  compareStrings,
+  extractEmbeddedIdsFromData,
+  hashFactContent,
+  uniqueSorted,
+} from './canonical.mjs';
 
 function normalizeTemplateIdentifier(idStr) {
   if (typeof idStr !== 'string') return '';
@@ -60,13 +67,61 @@ export function linkLoadedIndexes(entries) {
     }
   }
 
-  // 2. Keep manual links, reset auto-linked entries among participating repos
+  // 2. Snapshot previous link hashes before rebuilding auto-links so cross-repo changes cascade `stale: true`
   const participatingRepoIds = new Set(cloned.map((c) => c.index.repo.id));
+  const factHashLookup = new Map(); // "<repoId>::<factId>" -> contentHash
   for (const { index } of cloned) {
     for (const fact of index.facts || []) {
-      fact.links = (fact.links || []).filter(
-        (lnk) => lnk.origin === 'manual' || !participatingRepoIds.has(lnk.repo)
-      );
+      factHashLookup.set(`${index.repo.id}::${fact.id}`, hashFactContent(fact));
+    }
+  }
+
+  const prevLinkHashesByLocalFact = new Map(); // "<localRepoId>::<localFactId>" -> Map<linkKey, prevHash>
+  const crossRepoStaleSet = new Set();
+
+  const markLocalFactStale = (repoId, fact, reason) => {
+    const merged = uniqueSorted(
+      [...(fact.stale_reason ? fact.stale_reason.split(', ') : []), reason].filter(Boolean)
+    );
+    fact.stale = true;
+    fact.stale_reason = merged.join(', ');
+    crossRepoStaleSet.add(`${repoId}::${fact.id}`);
+  };
+
+  for (const { index } of cloned) {
+    const localRepoId = index.repo.id;
+    for (const fact of index.facts || []) {
+      const linkHashMap = new Map();
+      for (const lnk of fact.links || []) {
+        linkHashMap.set(`${lnk.repo}::${lnk.target_id}::${lnk.relation}`, lnk.target_hash ?? null);
+      }
+      prevLinkHashesByLocalFact.set(`${localRepoId}::${fact.id}`, linkHashMap);
+
+      // Keep manual links (updating/checking their target_hash if target repo is loaded), reset auto-linked entries
+      const keptLinks = [];
+      for (const lnk of fact.links || []) {
+        if (lnk.origin === 'manual') {
+          if (participatingRepoIds.has(lnk.repo)) {
+            const currentTargetHash = factHashLookup.get(`${lnk.repo}::${lnk.target_id}`) || null;
+            if (!currentTargetHash) {
+              markLocalFactStale(localRepoId, fact, `linked_target_deleted:${lnk.repo}::${lnk.target_id}`);
+            } else {
+              if (lnk.target_hash && lnk.target_hash !== currentTargetHash) {
+                markLocalFactStale(
+                  localRepoId,
+                  fact,
+                  `linked_repo_fact_changed:${lnk.repo}::${lnk.target_id}`
+                );
+              }
+              lnk.target_hash = currentTargetHash;
+            }
+          }
+          keptLinks.push(lnk);
+        } else if (!participatingRepoIds.has(lnk.repo)) {
+          keptLinks.push(lnk);
+        }
+      }
+      fact.links = keptLinks;
     }
   }
 
@@ -87,6 +142,25 @@ export function linkLoadedIndexes(entries) {
 
   const matchedFactLinks = [];
 
+  const attachAutoLinkWithHashCheck = (fromRepoId, fromFact, toRepoId, toFact, relation) => {
+    const currentTargetHash = factHashLookup.get(`${toRepoId}::${toFact.id}`) || null;
+    const prevMap = prevLinkHashesByLocalFact.get(`${fromRepoId}::${fromFact.id}`);
+    const linkKey = `${toRepoId}::${toFact.id}::${relation}`;
+    const prevHash = prevMap ? prevMap.get(linkKey) : null;
+
+    if (prevHash && currentTargetHash && prevHash !== currentTargetHash) {
+      markLocalFactStale(fromRepoId, fromFact, `linked_repo_fact_changed:${toRepoId}::${toFact.id}`);
+    }
+
+    fromFact.links.push({
+      repo: toRepoId,
+      target_id: toFact.id,
+      relation,
+      origin: 'linked',
+      target_hash: currentTargetHash,
+    });
+  };
+
   for (const consumer of consumers) {
     const cIds = consumer.fact.data.identifiers || [];
     const cbIds = consumer.fact.data.callback_identifiers || [];
@@ -96,18 +170,20 @@ export function linkLoadedIndexes(entries) {
       const pIds = provider.fact.data.identifiers || [];
 
       if (identifiersIntersect(cIds, pIds)) {
-        consumer.fact.links.push({
-          repo: provider.repoId,
-          target_id: provider.fact.id,
-          relation: 'consumes_from',
-          origin: 'linked',
-        });
-        provider.fact.links.push({
-          repo: consumer.repoId,
-          target_id: consumer.fact.id,
-          relation: 'provided_to',
-          origin: 'linked',
-        });
+        attachAutoLinkWithHashCheck(
+          consumer.repoId,
+          consumer.fact,
+          provider.repoId,
+          provider.fact,
+          'consumes_from'
+        );
+        attachAutoLinkWithHashCheck(
+          provider.repoId,
+          provider.fact,
+          consumer.repoId,
+          consumer.fact,
+          'provided_to'
+        );
         matchedFactLinks.push({
           from: `${consumer.repoId}::${consumer.fact.id}`,
           to: `${provider.repoId}::${provider.fact.id}`,
@@ -116,23 +192,53 @@ export function linkLoadedIndexes(entries) {
       }
 
       if (cbIds.length > 0 && identifiersIntersect(cbIds, pIds)) {
-        consumer.fact.links.push({
-          repo: provider.repoId,
-          target_id: provider.fact.id,
-          relation: 'async_callback_to',
-          origin: 'linked',
-        });
-        provider.fact.links.push({
-          repo: consumer.repoId,
-          target_id: consumer.fact.id,
-          relation: 'async_callback_from',
-          origin: 'linked',
-        });
+        attachAutoLinkWithHashCheck(
+          consumer.repoId,
+          consumer.fact,
+          provider.repoId,
+          provider.fact,
+          'async_callback_to'
+        );
+        attachAutoLinkWithHashCheck(
+          provider.repoId,
+          provider.fact,
+          consumer.repoId,
+          consumer.fact,
+          'async_callback_from'
+        );
         matchedFactLinks.push({
           from: `${consumer.repoId}::${consumer.fact.id}`,
           to: `${provider.repoId}::${provider.fact.id}`,
           relation: 'async_callback_to',
         });
+      }
+    }
+  }
+
+  // Cascade intra-repo staleness for any fact newly marked stale by cross-repo changes
+  for (const { index } of cloned) {
+    const repoId = index.repo.id;
+    const byId = new Map((index.facts || []).map((f) => [f.id, f]));
+    const reverseFactDeps = new Map();
+    for (const f of index.facts || []) {
+      for (const upId of extractEmbeddedIdsFromData(f.data).facts) {
+        if (upId === f.id) continue;
+        if (!reverseFactDeps.has(upId)) reverseFactDeps.set(upId, new Set());
+        reverseFactDeps.get(upId).add(f.id);
+      }
+    }
+    const queue = (index.facts || []).filter((f) => f.stale).map((f) => f.id);
+    const seen = new Set(queue);
+    while (queue.length > 0) {
+      const currId = queue.shift();
+      for (const depId of reverseFactDeps.get(currId) || []) {
+        const depFact = byId.get(depId);
+        if (!depFact) continue;
+        markLocalFactStale(repoId, depFact, `upstream_fact_stale:${currId}`);
+        if (!seen.has(depId)) {
+          seen.add(depId);
+          queue.push(depId);
+        }
       }
     }
   }
@@ -160,6 +266,7 @@ export function linkLoadedIndexes(entries) {
       repos_linked: [...participatingRepoIds].sort(compareStrings),
       package_links: packageLinks,
       interface_links: matchedFactLinks,
+      cross_repo_stale_facts: [...crossRepoStaleSet].sort(compareStrings),
       unmatched_consumers: unmatchedConsumers,
     },
   };
@@ -212,14 +319,39 @@ export function buildStatus(index) {
 }
 
 export function buildTodo(index, { limit = 50 } = {}) {
-  const staleFacts = (index.facts || [])
-    .filter((f) => f.stale)
+  const staleFactList = (index.facts || []).filter((f) => f.stale);
+  const staleFactSet = new Set(staleFactList.map((f) => f.id));
+  const staleDepsByFact = new Map();
+  for (const f of staleFactList) {
+    const upStale = extractEmbeddedIdsFromData(f.data).facts.filter(
+      (upId) => upId !== f.id && staleFactSet.has(upId)
+    );
+    staleDepsByFact.set(f.id, upStale);
+  }
+
+  const memoDepth = new Map();
+  const computeDepth = (factId, visiting = new Set()) => {
+    if (memoDepth.has(factId)) return memoDepth.get(factId);
+    if (visiting.has(factId)) return 0;
+    visiting.add(factId);
+    let depth = 0;
+    for (const upId of staleDepsByFact.get(factId) || []) {
+      depth = Math.max(depth, 1 + computeDepth(upId, visiting));
+    }
+    visiting.delete(factId);
+    memoDepth.set(factId, depth);
+    return depth;
+  };
+
+  const staleFacts = staleFactList
     .map((f) => ({
       id: f.id,
       category: f.category,
+      dependency_depth: computeDepth(f.id),
       stale_reason: f.stale_reason,
       sources: f.sources,
-    }));
+    }))
+    .sort((a, b) => a.dependency_depth - b.dependency_depth || compareStrings(a.id, b.id));
 
   const filesNeedingAttention = (index.files || []).filter(
     (f) => f.stale || f.summary === null

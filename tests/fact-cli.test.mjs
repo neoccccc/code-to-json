@@ -5,12 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { readJsonFile, writeCanonicalIndex } from '../skills/code-to-json/scripts/lib/canonical.mjs';
-import { linkLoadedIndexes, queryIndex } from '../skills/code-to-json/scripts/lib/link-query.mjs';
-import { applyPatch, validateIndex } from '../skills/code-to-json/scripts/lib/patch-validate.mjs';
-import { scanRepository, syncRepository } from '../skills/code-to-json/scripts/lib/repo-scan.mjs';
+import { readJsonFile, writeCanonicalIndex } from '../packages/fact-cli/lib/canonical.mjs';
+import { buildTodo, linkLoadedIndexes, queryIndex } from '../packages/fact-cli/lib/link-query.mjs';
+import { applyPatch, validateIndex } from '../packages/fact-cli/lib/patch-validate.mjs';
+import { scanRepository, syncRepository } from '../packages/fact-cli/lib/repo-scan.mjs';
 
-const CLI_PATH = path.resolve('skills/code-to-json/scripts/fact-cli.mjs');
+const BOOTSTRAP_CLI_PATH = path.resolve('skills/code-to-json/scripts/fact-cli.mjs');
+const UPDATE_CLI_PATH = path.resolve('skills/fact_index_update/scripts/fact-cli.mjs');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `c2j-${prefix}-`));
@@ -454,11 +455,263 @@ test('multi-repo link connects custom CDK packages, provider/consumer identifier
   assert.equal(providerSlice.facts.length, 1);
   assert.equal(providerSlice.facts[0].id, 'fact:interface:provider-doc-workflow');
 
-  // 4. End-to-end CLI binary execution smoke test
+  // 4. End-to-end CLI binary execution smoke test across both skill launchers
   const fwPath = path.join(tmp, 'fw-index.json');
   writeCanonicalIndex(fwPath, entries[0].index);
-  const cliOut = JSON.parse(
-    execFileSync('node', [CLI_PATH, 'validate', '--index', fwPath], { encoding: 'utf8' })
+  const bootstrapCliOut = JSON.parse(
+    execFileSync('node', [BOOTSTRAP_CLI_PATH, 'validate', '--index', fwPath], { encoding: 'utf8' })
   );
-  assert.equal(cliOut.ok, true);
+  assert.equal(bootstrapCliOut.ok, true);
+
+  const updateCliOut = JSON.parse(
+    execFileSync('node', [UPDATE_CLI_PATH, 'status', '--index', fwPath], { encoding: 'utf8' })
+  );
+  assert.equal(updateCliOut.repo_id, 'acme/framework-repo');
+});
+
+test('Tree-sitter AST refs + fact.data IDs cascade staleness across multi-hop constants, callers, topological todo, and patch', async (t) => {
+  const tmp = makeTempDir('cascade');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/config.js': `export const BASE_MB = 10;\n`,
+    'src/limits.js': `import { BASE_MB } from './config.js';\nexport const MAX_BYTES = BASE_MB * 1024 * 1024;\n`,
+    'src/upload.js': `import { MAX_BYTES } from './limits.js';\nexport function handleUpload(size) {\n  if (size > MAX_BYTES) throw new Error('TooLarge');\n  return true;\n}\n`,
+  });
+
+  const initial = await scanRepository(tmp, { repoId: 'acme/upload-svc' });
+
+  // Verify Tree-sitter extracted non-call constant `refs` deterministically!
+  const symMap0 = new Map(initial.symbols.map((s) => [s.id, s]));
+  assert.deepEqual(symMap0.get('sym:src/limits.js#MAX_BYTES:constant').refs, [
+    'sym:src/config.js#BASE_MB:constant',
+  ]);
+  assert.deepEqual(symMap0.get('sym:src/upload.js#handleUpload:function').refs, [
+    'sym:src/limits.js#MAX_BYTES:constant',
+  ]);
+
+  const enriched = applyPatch(initial, {
+    file_summaries: {
+      'file:src/config.js': 'Base upload config.',
+      'file:src/limits.js': 'Computed byte limits.',
+      'file:src/upload.js': 'Upload endpoint handler.',
+    },
+    symbol_summaries: {
+      'sym:src/config.js#BASE_MB:constant': 'Base upload cap in MB.',
+      'sym:src/limits.js#MAX_BYTES:constant': 'Derived byte limit.',
+      'sym:src/upload.js#handleUpload:function': 'Rejects payloads above MAX_BYTES.',
+    },
+    facts: [
+      {
+        id: 'fact:config:base-upload-mb',
+        category: 'config',
+        statement: 'BASE_MB defaults to 10.',
+        data: { keys: ['BASE_MB'], defaults: { BASE_MB: 10 } },
+        sources: [{ file: 'file:src/config.js', symbol: 'sym:src/config.js#BASE_MB:constant', lines: [1, 1] }],
+      },
+      {
+        id: 'fact:interface:provider-upload',
+        category: 'interface',
+        statement: 'handleUpload enforces a 10MB payload ceiling.',
+        data: {
+          role: 'provider',
+          channel: 'Function',
+          identifiers: ['handleUpload'],
+          values: { maxMb: 10 },
+        },
+        sources: [{ file: 'file:src/upload.js', symbol: 'sym:src/upload.js#handleUpload:function', lines: [2, 5] }],
+      },
+      {
+        id: 'fact:flow:upload-pipeline',
+        category: 'flow',
+        statement: 'Upload flow validates size via provider-upload interface (10MB cap).',
+        data: {
+          trigger: 'uploadRequest',
+          steps: ['fact:interface:provider-upload'],
+        },
+        sources: [{ file: 'file:src/upload.js', symbol: 'sym:src/upload.js#handleUpload:function', lines: [2, 5] }],
+      },
+    ],
+  }).index;
+
+  // Edit ONLY src/config.js (10 -> 50)! Leave limits.js and upload.js untouched!
+  writeFiles(tmp, {
+    'src/config.js': `export const BASE_MB = 50;\n`,
+  });
+
+  const { index: synced, report } = await syncRepository(tmp, enriched);
+
+  // All 3 facts deterministically cascaded to stale without any agent `depends_on`!
+  assert.deepEqual(report.stale_facts, [
+    'fact:config:base-upload-mb',
+    'fact:flow:upload-pipeline',
+    'fact:interface:provider-upload',
+  ]);
+
+  const postUploadFact = synced.facts.find((f) => f.id === 'fact:interface:provider-upload');
+  assert.equal(postUploadFact.stale, true);
+  assert.match(postUploadFact.stale_reason, /upstream_symbol_changed:sym:src\/config\.js#BASE_MB:constant->sym:src\/upload\.js#handleUpload:function/);
+
+  // Verify topological ordering in `todo`: depth 0 base facts come BEFORE depth 1 composite flow fact!
+  const todo = buildTodo(synced);
+  const depths = new Map(todo.stale_facts.map((f) => [f.id, f.dependency_depth]));
+  assert.equal(depths.get('fact:config:base-upload-mb'), 0);
+  assert.equal(depths.get('fact:interface:provider-upload'), 0);
+  assert.equal(depths.get('fact:flow:upload-pipeline'), 1);
+  assert.equal(todo.stale_facts.at(-1).id, 'fact:flow:upload-pipeline');
+
+  // Verify `patch` safety net: if agent refreshes everything first, then later updates `provider-upload` ALONE,
+  // `upload-pipeline` automatically flips back to stale so `validate --strict` catches it!
+  const allResolved = applyPatch(synced, {
+    mark_fresh: ['file:src/config.js', 'sym:src/config.js#BASE_MB:constant'],
+    facts: [
+      {
+        id: 'fact:config:base-upload-mb',
+        category: 'config',
+        statement: 'BASE_MB defaults to 50.',
+        data: { keys: ['BASE_MB'], defaults: { BASE_MB: 50 } },
+        sources: [{ file: 'file:src/config.js', symbol: 'sym:src/config.js#BASE_MB:constant', lines: [1, 1] }],
+      },
+      {
+        id: 'fact:interface:provider-upload',
+        category: 'interface',
+        statement: 'handleUpload enforces a 50MB payload ceiling.',
+        data: { role: 'provider', channel: 'Function', identifiers: ['handleUpload'], values: { maxMb: 50 } },
+        sources: [{ file: 'file:src/upload.js', symbol: 'sym:src/upload.js#handleUpload:function', lines: [2, 5] }],
+      },
+      {
+        id: 'fact:flow:upload-pipeline',
+        category: 'flow',
+        statement: 'Upload flow validates size via provider-upload interface (50MB cap).',
+        data: { trigger: 'uploadRequest', steps: ['fact:interface:provider-upload'] },
+        sources: [{ file: 'file:src/upload.js', symbol: 'sym:src/upload.js#handleUpload:function', lines: [2, 5] }],
+      },
+    ],
+  }).index;
+  assert.equal(validateIndex(allResolved, { strict: true }).ok, true);
+
+  // Now update ONLY `fact:interface:provider-upload` (50 -> 100) without updating `fact:flow:upload-pipeline`
+  const partialPatch = applyPatch(allResolved, {
+    facts: [
+      {
+        id: 'fact:interface:provider-upload',
+        category: 'interface',
+        statement: 'handleUpload enforces a 100MB payload ceiling.',
+        data: { role: 'provider', channel: 'Function', identifiers: ['handleUpload'], values: { maxMb: 100 } },
+        sources: [{ file: 'file:src/upload.js', symbol: 'sym:src/upload.js#handleUpload:function', lines: [2, 5] }],
+      },
+    ],
+  }).index;
+
+  const flowAfterPartial = partialPatch.facts.find((f) => f.id === 'fact:flow:upload-pipeline');
+  assert.equal(flowAfterPartial.stale, true);
+  assert.equal(flowAfterPartial.stale_reason, 'upstream_fact_updated:fact:interface:provider-upload');
+  assert.equal(validateIndex(partialPatch, { strict: true }).ok, false);
+});
+
+test('body-only helper change stays bounded to 1 hop while cross-repo target_hash change cascades across repos', async (t) => {
+  const tmp = makeTempDir('bounded-and-cross');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const repoA = path.join(tmp, 'repo-a');
+  const repoB = path.join(tmp, 'repo-b');
+
+  writeFiles(repoA, {
+    'src/logger.js': `export function logMsg(msg) {\n  return '[v1] ' + msg;\n}\n`,
+    'src/mid.js': `import { logMsg } from './logger.js';\nexport function runMid(x) {\n  return logMsg(x);\n}\n`,
+    'src/top.js': `import { runMid } from './mid.js';\nexport function runTop(x) {\n  return runMid(x);\n}\n`,
+  });
+
+  writeFiles(repoB, {
+    'src/provider.js': `export function handleRpc(req) {\n  return req.docId;\n}\n`,
+  });
+
+  const scanA = await scanRepository(repoA, { repoId: 'acme/repo-a' });
+  const scanB = await scanRepository(repoB, { repoId: 'acme/repo-b' });
+
+  const enrichedA = applyPatch(scanA, {
+    facts: [
+      {
+        id: 'fact:architecture:mid-layer',
+        category: 'architecture',
+        statement: 'runMid formats messages via logger.',
+        data: { targets: ['sym:src/mid.js#runMid:function'] },
+        sources: [{ file: 'file:src/mid.js', symbol: 'sym:src/mid.js#runMid:function', lines: [2, 4] }],
+      },
+      {
+        id: 'fact:architecture:top-layer',
+        category: 'architecture',
+        statement: 'runTop delegates to runMid.',
+        data: { targets: ['sym:src/top.js#runTop:function'] },
+        sources: [{ file: 'file:src/top.js', symbol: 'sym:src/top.js#runTop:function', lines: [2, 4] }],
+      },
+      {
+        id: 'fact:interface:consumer-rpc',
+        category: 'interface',
+        statement: 'Calls doc-rpc with docId.',
+        data: { role: 'consumer', channel: 'RPC', identifiers: ['doc-rpc'], inputs: ['docId'] },
+        sources: [{ file: 'file:src/top.js', symbol: 'sym:src/top.js#runTop:function', lines: [2, 4] }],
+      },
+      {
+        id: 'fact:flow:top-rpc-flow',
+        category: 'flow',
+        statement: 'Executes consumer-rpc during top flow.',
+        data: { trigger: 'runTop', steps: ['fact:interface:consumer-rpc'] },
+        sources: [{ file: 'file:src/top.js', symbol: 'sym:src/top.js#runTop:function', lines: [2, 4] }],
+      },
+    ],
+  }).index;
+
+  const enrichedB = applyPatch(scanB, {
+    facts: [
+      {
+        id: 'fact:interface:provider-rpc',
+        category: 'interface',
+        statement: 'Provides doc-rpc accepting docId.',
+        data: { role: 'provider', channel: 'RPC', identifiers: ['doc-rpc'], inputs: ['docId'] },
+        sources: [{ file: 'file:src/provider.js', symbol: 'sym:src/provider.js#handleRpc:function', lines: [1, 3] }],
+      },
+    ],
+  }).index;
+
+  // 1. Test bounded 1-hop body-only change in Repo A (`logMsg` body changes '[v1]' -> '[v2]', signature identical!)
+  writeFiles(repoA, {
+    'src/logger.js': `export function logMsg(msg) {\n  return '[v2] ' + msg;\n}\n`,
+  });
+  const { index: syncedA } = await syncRepository(repoA, enrichedA);
+  const midFact = syncedA.facts.find((f) => f.id === 'fact:architecture:mid-layer');
+  const topFact = syncedA.facts.find((f) => f.id === 'fact:architecture:top-layer');
+  assert.equal(midFact.stale, true); // 1-hop direct caller IS flagged
+  assert.equal(topFact.stale, false); // 2-hop caller is NOT spammed by internal logger body tweak!
+
+  // 2. Test cross-repo target_hash cascade when Repo B updates its provider contract!
+  const linked1 = linkLoadedIndexes([
+    { key: 'a', index: enrichedA },
+    { key: 'b', index: enrichedB },
+  ]);
+  assert.deepEqual(linked1.report.cross_repo_stale_facts, []);
+
+  // Repo B adds required `tenantId` input to `provider-rpc`
+  const updatedB = applyPatch(linked1.entries[1].index, {
+    facts: [
+      {
+        id: 'fact:interface:provider-rpc',
+        category: 'interface',
+        statement: 'Provides doc-rpc accepting docId and tenantId.',
+        data: { role: 'provider', channel: 'RPC', identifiers: ['doc-rpc'], inputs: ['docId', 'tenantId'] },
+        sources: [{ file: 'file:src/provider.js', symbol: 'sym:src/provider.js#handleRpc:function', lines: [1, 3] }],
+      },
+    ],
+  }).index;
+
+  const linked2 = linkLoadedIndexes([
+    { key: 'a', index: linked1.entries[0].index },
+    { key: 'b', index: updatedB },
+  ]);
+
+  // Both Repo A's `consumer-rpc` AND Repo A's `top-rpc-flow` (which references `consumer-rpc`) cascaded to stale!
+  assert.deepEqual(linked2.report.cross_repo_stale_facts, [
+    'acme/repo-a::fact:flow:top-rpc-flow',
+    'acme/repo-a::fact:interface:consumer-rpc',
+  ]);
 });
