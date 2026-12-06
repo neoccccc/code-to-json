@@ -118,9 +118,19 @@ function isBinaryBuffer(buf) {
   return false;
 }
 
+const IGNORED_REL_PREFIXES = [
+  '.github/skills/',
+  '.agents/skills/',
+  '.agent/skills/',
+  '.claude/skills/',
+];
+
 function shouldSkipPath(posixRelPath, excludedRelPath) {
   if (!posixRelPath) return true;
   if (excludedRelPath && posixRelPath === excludedRelPath) return true;
+  for (const prefix of IGNORED_REL_PREFIXES) {
+    if (posixRelPath.startsWith(prefix)) return true;
+  }
   const base = path.posix.basename(posixRelPath);
   if (IGNORED_FILES.has(base) || base === 'fact_index.json') return true;
   const parts = posixRelPath.split('/');

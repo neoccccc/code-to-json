@@ -11,7 +11,7 @@ import { applyPatch, validateIndex } from '../packages/fact-cli/lib/patch-valida
 import { scanRepository, syncRepository } from '../packages/fact-cli/lib/repo-scan.mjs';
 
 const BOOTSTRAP_CLI_PATH = path.resolve('skills/code-to-json/scripts/fact-cli.mjs');
-const UPDATE_CLI_PATH = path.resolve('skills/fact_index_update/scripts/fact-cli.mjs');
+const UPDATE_CLI_PATH = path.resolve('skills/fact-index-update/scripts/fact-cli.mjs');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `c2j-${prefix}-`));
@@ -714,4 +714,72 @@ test('body-only helper change stays bounded to 1 hop while cross-repo target_has
     'acme/repo-a::fact:flow:top-rpc-flow',
     'acme/repo-a::fact:interface:consumer-rpc',
   ]);
+});
+
+test('both skills run 100% standalone when copied into an isolated target repo .github/skills/ with zero node_modules', (t) => {
+  const targetRepo = makeTempDir('isolated-github-skills');
+  t.after(() => fs.rmSync(targetRepo, { recursive: true, force: true }));
+
+  // Copy ONLY the two skill folders into `<targetRepo>/.github/skills/` (zero node_modules!)
+  const ghSkillsDir = path.join(targetRepo, '.github/skills');
+  fs.mkdirSync(ghSkillsDir, { recursive: true });
+  fs.cpSync(path.resolve('skills/code-to-json'), path.join(ghSkillsDir, 'code-to-json'), {
+    recursive: true,
+  });
+  fs.cpSync(path.resolve('skills/fact-index-update'), path.join(ghSkillsDir, 'fact-index-update'), {
+    recursive: true,
+  });
+
+  writeFiles(targetRepo, {
+    'src/worker.js': `export const RETRIES = 3;\nexport function runJob(id) {\n  return { id, retries: RETRIES };\n}\n`,
+  });
+
+  const copiedBootstrapCli = path.join(ghSkillsDir, 'code-to-json/scripts/fact-cli.mjs');
+  const copiedUpdateCli = path.join(ghSkillsDir, 'fact-index-update/scripts/fact-cli.mjs');
+
+  // 1. Run standalone `code-to-json` `scan` from `.github/skills/code-to-json/`
+  const scanRes = JSON.parse(
+    execFileSync('node', [copiedBootstrapCli, 'scan', '--repo', targetRepo], { encoding: 'utf8' })
+  );
+  assert.equal(scanRes.ok, true);
+
+  // Ensure `.github/skills/` files themselves were ignored during scan!
+  const index = readJsonFile(path.join(targetRepo, 'fact_index.json'));
+  assert.deepEqual(
+    index.files.map((f) => f.path),
+    ['src/worker.js']
+  );
+  assert.equal(index.symbols.length, 2);
+
+  // 2. Patch a fact and run standalone `fact-index-update` `sync` + `validate` from `.github/skills/fact-index-update/`
+  const patchPayload = JSON.stringify({
+    file_summaries: { 'file:src/worker.js': 'Job worker module.' },
+    symbol_summaries: {
+      'sym:src/worker.js#RETRIES:constant': 'Max retry count.',
+      'sym:src/worker.js#runJob:function': 'Runs job with RETRIES.',
+    },
+    facts: [
+      {
+        id: 'fact:constraint:worker-retries',
+        category: 'constraint',
+        statement: 'runJob enforces 3 retries.',
+        data: { targets: ['sym:src/worker.js#runJob:function'], values: { retries: 3 } },
+        sources: [{ file: 'file:src/worker.js', symbol: 'sym:src/worker.js#runJob:function', lines: [2, 4] }],
+      },
+    ],
+  });
+  execFileSync('node', [copiedBootstrapCli, 'patch', '--index', path.join(targetRepo, 'fact_index.json'), '--input', '-'], {
+    input: patchPayload,
+    encoding: 'utf8',
+  });
+
+  // Modify RETRIES = 5 -> verify standalone `fact-index-update` `sync` cascades `worker-retries` to stale!
+  writeFiles(targetRepo, {
+    'src/worker.js': `export const RETRIES = 5;\nexport function runJob(id) {\n  return { id, retries: RETRIES };\n}\n`,
+  });
+  const syncRes = JSON.parse(
+    execFileSync('node', [copiedUpdateCli, 'sync', '--repo', targetRepo], { encoding: 'utf8' })
+  );
+  assert.equal(syncRes.ok, true);
+  assert.deepEqual(syncRes.report.stale_facts, ['fact:constraint:worker-retries']);
 });

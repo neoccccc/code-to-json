@@ -1,17 +1,41 @@
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import { Language, Parser } from 'web-tree-sitter';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { hashSymbolSpan, makeSymbolBaseId, uniqueSorted } from './canonical.mjs';
 
-const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 let cachedParserPromise = null;
+
+async function loadTreeSitterRuntime() {
+  const vendorDir = path.resolve(__dirname, '../vendor');
+  const vendoredJs = path.join(vendorDir, 'tree-sitter.js');
+  const vendoredCoreWasm = path.join(vendorDir, 'tree-sitter.wasm');
+  const vendoredJsWasm = path.join(vendorDir, 'tree-sitter-javascript.wasm');
+
+  if (
+    fs.existsSync(vendoredJs) &&
+    fs.existsSync(vendoredCoreWasm) &&
+    fs.existsSync(vendoredJsWasm)
+  ) {
+    const { Language, Parser } = await import(pathToFileURL(vendoredJs).href);
+    return { Language, Parser, jsWasmPath: vendoredJsWasm };
+  }
+
+  // Fallback for local workspace development from `packages/fact-cli`
+  const require = createRequire(import.meta.url);
+  const { Language, Parser } = await import('web-tree-sitter');
+  const jsWasmPath = require.resolve('tree-sitter-wasms/out/tree-sitter-javascript.wasm');
+  return { Language, Parser, jsWasmPath };
+}
 
 export async function getJsParser() {
   if (!cachedParserPromise) {
     cachedParserPromise = (async () => {
+      const { Language, Parser, jsWasmPath } = await loadTreeSitterRuntime();
       await Parser.init();
-      const wasmPath = require.resolve('tree-sitter-wasms/out/tree-sitter-javascript.wasm');
-      const jsLang = await Language.load(wasmPath);
+      const jsLang = await Language.load(jsWasmPath);
       const parser = new Parser();
       parser.setLanguage(jsLang);
       return parser;

@@ -1,5 +1,5 @@
 ---
-name: fact_index_update
+name: fact-index-update
 description: >-
   Incrementally update an existing fact_index.json after code edits, commits, PR
   diffs, or cross-repo contract changes using deterministic Tree-sitter AST
@@ -9,14 +9,15 @@ description: >-
   instead).
 ---
 
-# Fact Index Update (`fact_index_update`)
+# Fact Index Update (`fact-index-update`)
 
 Incrementally synchronize an existing **`fact_index.json`** after PRs, commits, local edits, or upstream cross-repo contract changes — updating only impacted symbols and cascaded facts while keeping clean, conflict-free Git diffs.
 
 > **Precondition:** `<repo_root>/fact_index.json` must already exist. If the repository has no `fact_index.json` yet, **use the `code-to-json` skill** to bootstrap it first. **Never run `scan` on an existing `fact_index.json`.**
 
-Read detailed cascade reason codes and category `data` schemas as needed:
+Read detailed cascade reason codes, JSON Schema, and category `data` rules as needed:
 * [update-and-cascade.md](./references/update-and-cascade.md)
+* [fact_index.schema.json](./references/fact_index.schema.json)
 
 ---
 

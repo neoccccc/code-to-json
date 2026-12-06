@@ -6,7 +6,7 @@ description: >-
   with concrete code values, and initial cross-repo interface links. Use when a
   repository does not yet have fact_index.json or when explicitly asked to
   generate a fresh fact_index.json from scratch. Do not use for incremental PR
-  or commit updates on an existing fact_index.json (use fact_index_update
+  or commit updates on an existing fact_index.json (use fact-index-update
   instead).
 ---
 
@@ -14,7 +14,7 @@ description: >-
 
 Explore an unindexed repository and generate its initial **`fact_index.json`** — a deterministic, code-grounded single source of truth that powers downstream Document Contracts.
 
-> **Scope Guardrail:** If `<repo_root>/fact_index.json` **already exists** and the user wants to update it after code or PR changes, **stop and use the `fact_index_update` skill instead**. Running `scan` over an existing index overwrites prior summaries and manual cross-repo links.
+> **Scope Guardrail:** If `<repo_root>/fact_index.json` **already exists** and the user wants to update it after code or PR changes, **stop and use the `fact-index-update` skill instead**. Running `scan` over an existing index overwrites prior summaries and manual cross-repo links.
 
 Read reference specs only as needed:
 * Schema, ID grammar, and required concrete `data` shapes: [schema-and-ids.md](./references/schema-and-ids.md)
