@@ -68,13 +68,13 @@ node <skill_dir>/scripts/fact-cli.mjs link <repo_root>/fact_index.json <sibling_
 If a remote repo's contract changed (`target_hash` mismatch), `link` marks the affected local consumer facts (and downstream local facts) `stale: true` and lists them under `cross_repo_stale_facts`.
 
 ### Step 3: Inspect the Topological Work Queue (`todo`)
-Fetch only the stale/added items requiring attention:
+Fetch stale/added items and any completeness gaps requiring attention:
 
 ```bash
-node <skill_dir>/scripts/fact-cli.mjs todo --index <repo_root>/fact_index.json
+node <skill_dir>/scripts/fact-cli.mjs todo --index <repo_root>/fact_index.json --limit 15
 ```
 
-`todo.stale_facts` is sorted by `dependency_depth` (`0` = leaf/base facts first, `1+` = downstream facts referencing stale upstream facts).
+`todo.stale_facts` is sorted by `dependency_depth` (`0` = leaf/base facts first, `1+` = downstream facts referencing stale upstream facts), and `todo.progress` tracks remaining unsummarized files, undocumented public/private symbols, uncovered `process.env` keys, and uncovered directories. Loop through batches until `todo.progress.complete === true`.
 
 ### Step 4: Read Changed Code & Apply Targeted Patches
 Read **only** the modified/added files and symbols cited in `todo`, working from `dependency_depth: 0` upward, and apply a minimal patch:

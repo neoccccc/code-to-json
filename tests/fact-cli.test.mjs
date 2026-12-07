@@ -810,3 +810,155 @@ test('both skills include standalone package.json and run cleanly when copied in
   assert.equal(syncRes.ok, true);
   assert.deepEqual(syncRes.report.stale_facts, ['fact:constraint:worker-retries']);
 });
+
+test('TypeScript + TSX scan extracts interfaces, types, enums, private/object helpers, tsconfig paths, NodeNext .js->.ts, and enforces strict completeness gates', async (t) => {
+  const tmp = makeTempDir('typescript-strict');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'tsconfig.json': `{
+      // JSONC comment in tsconfig
+      "compilerOptions": {
+        "baseUrl": ".",
+        "paths": {
+          "@domain/*": ["src/domain/*"],
+        },
+      },
+    }`,
+    'src/domain/types.ts': `export interface OrderPayload {
+  orderId: string;
+  amount: number;
+}
+export type CurrencyCode = 'USD' | 'CAD';
+export enum OrderState {
+  Created = 'CREATED',
+  Paid = 'PAID',
+}
+`,
+    'src/domain/index.ts': `export * from './types.js';\n`,
+    'src/handlers/order.ts': `import type { OrderPayload, CurrencyCode } from '@domain/index';
+
+const internalHelpers = {
+  clampAmount: (val: number): number => (val < 0 ? 0 : val),
+  formatCurrency(code: CurrencyCode): string {
+    return code.toLowerCase();
+  },
+};
+
+export abstract class BaseHandler {
+  private readonly maxRetries = 3;
+  protected abstract validate(input: OrderPayload): boolean;
+}
+
+export class OrderHandler extends BaseHandler {
+  protected validate(input: OrderPayload): boolean {
+    return internalHelpers.clampAmount(input.amount) > 0;
+  }
+
+  public handle = async (payload: OrderPayload): Promise<string> => {
+    const cur = (process.env.DEFAULT_CURRENCY || 'USD') as CurrencyCode;
+    if (!this.validate(payload)) throw new Error('Invalid');
+    return internalHelpers.formatCurrency(cur);
+  };
+}
+`,
+    'src/ui/Badge.tsx': `import { OrderState } from '../domain/types.js';
+export function StatusBadge(props: { state: OrderState }) {
+  const label = props.state === OrderState.Paid ? 'Paid' : 'Open';
+  return <span>{label}</span>;
+}
+`,
+  });
+
+  const index = await scanRepository(tmp, { repoId: 'acme/ts-service' });
+  const symIds = new Set(index.symbols.map((s) => s.id));
+
+  // 1. All TypeScript interfaces, types, enums, abstract classes, private properties, arrow methods, object helpers, and TSX components extracted!
+  assert.ok(symIds.has('sym:src/domain/types.ts#OrderPayload:interface'));
+  assert.ok(symIds.has('sym:src/domain/types.ts#CurrencyCode:type'));
+  assert.ok(symIds.has('sym:src/domain/types.ts#OrderState:enum'));
+  assert.ok(symIds.has('sym:src/handlers/order.ts#internalHelpers:constant'));
+  assert.ok(symIds.has('sym:src/handlers/order.ts#internalHelpers.clampAmount:method'));
+  assert.ok(symIds.has('sym:src/handlers/order.ts#internalHelpers.formatCurrency:method'));
+  assert.ok(symIds.has('sym:src/handlers/order.ts#BaseHandler:class'));
+  assert.ok(symIds.has('sym:src/handlers/order.ts#BaseHandler.maxRetries:property'));
+  assert.ok(symIds.has('sym:src/handlers/order.ts#BaseHandler.validate:method'));
+  assert.ok(symIds.has('sym:src/handlers/order.ts#OrderHandler:class'));
+  assert.ok(symIds.has('sym:src/handlers/order.ts#OrderHandler.validate:method'));
+  assert.ok(symIds.has('sym:src/handlers/order.ts#OrderHandler.handle:method'));
+  assert.ok(symIds.has('sym:src/ui/Badge.tsx#StatusBadge:function'));
+
+  // 2. Verify tsconfig `@domain/index` barrel + NodeNext `../domain/types.js` -> `.ts` resolution AND TS type `refs`!
+  const symMap = new Map(index.symbols.map((s) => [s.id, s]));
+  const handleMethod = symMap.get('sym:src/handlers/order.ts#OrderHandler.handle:method');
+  assert.ok(handleMethod.refs.includes('sym:src/domain/types.ts#OrderPayload:interface'));
+  assert.ok(handleMethod.refs.includes('sym:src/domain/types.ts#CurrencyCode:type'));
+  assert.ok(handleMethod.calls.includes('sym:src/handlers/order.ts#internalHelpers.formatCurrency:method'));
+
+  const badgeSym = symMap.get('sym:src/ui/Badge.tsx#StatusBadge:function');
+  assert.ok(badgeSym.refs.includes('sym:src/domain/types.ts#OrderState:enum'));
+
+  // 3. Verify `validate --strict` REJECTS partial lazy indexing!
+  const lazyPatch = applyPatch(index, {
+    facts: [
+      {
+        id: 'fact:overview:ts-entry',
+        category: 'overview',
+        statement: 'OrderHandler handles orders.',
+        data: { entrypoints: ['file:src/handlers/order.ts'] },
+        sources: [{ file: 'file:src/handlers/order.ts', symbol: null, lines: [1, 10] }],
+      },
+    ],
+  }).index;
+
+  const lazyValidation = validateIndex(lazyPatch, { strict: true });
+  assert.equal(lazyValidation.ok, false);
+  // Must flag missing file summaries, missing symbol summaries, uncovered env key DEFAULT_CURRENCY, and uncovered dirs (src/domain, src/ui)!
+  assert.ok(lazyValidation.errors.some((e) => e.includes('code/config file(s) are missing summary')));
+  assert.ok(lazyValidation.errors.some((e) => e.includes('public/private symbol(s) are missing summary')));
+  assert.ok(lazyValidation.errors.some((e) => e.includes('DEFAULT_CURRENCY')));
+  assert.ok(lazyValidation.errors.some((e) => e.includes('src/domain')));
+  assert.ok(lazyValidation.errors.some((e) => e.includes('src/ui')));
+
+  // 4. Populate complete summaries + env config + directory facts -> passes `validate --strict`!
+  const fileSummaries = {};
+  for (const f of lazyPatch.files) {
+    fileSummaries[f.id] = `Summary for ${f.path}.`;
+  }
+  const symbolSummaries = {};
+  for (const s of lazyPatch.symbols) {
+    symbolSummaries[s.id] = `Summary for ${s.qualified_name}.`;
+  }
+
+  const completePatch = applyPatch(lazyPatch, {
+    file_summaries: fileSummaries,
+    symbol_summaries: symbolSummaries,
+    facts: [
+      {
+        id: 'fact:config:default-currency',
+        category: 'config',
+        statement: 'DEFAULT_CURRENCY configures fallback order currency (default USD).',
+        data: { keys: ['DEFAULT_CURRENCY'], defaults: { DEFAULT_CURRENCY: 'USD' } },
+        sources: [{ file: 'file:src/handlers/order.ts', symbol: 'sym:src/handlers/order.ts#OrderHandler.handle:method', lines: [20, 24] }],
+      },
+      {
+        id: 'fact:data:order-payload',
+        category: 'data',
+        statement: 'OrderPayload defines orderId and amount.',
+        data: { name: 'OrderPayload', fields: ['orderId', 'amount'] },
+        sources: [{ file: 'file:src/domain/types.ts', symbol: 'sym:src/domain/types.ts#OrderPayload:interface', lines: [1, 4] }],
+      },
+      {
+        id: 'fact:interface:ui-status-badge',
+        category: 'interface',
+        statement: 'StatusBadge renders Paid vs Open label for OrderState.',
+        data: { role: 'provider', channel: 'Component', identifiers: ['StatusBadge'], inputs: ['state'] },
+        sources: [{ file: 'file:src/ui/Badge.tsx', symbol: 'sym:src/ui/Badge.tsx#StatusBadge:function', lines: [2, 5] }],
+      },
+    ],
+  }).index;
+
+  const strictPass = validateIndex(completePatch, { strict: true });
+  assert.equal(strictPass.ok, true, JSON.stringify(strictPass.errors));
+  assert.equal(buildTodo(completePatch).progress.complete, true);
+});

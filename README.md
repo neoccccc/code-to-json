@@ -19,7 +19,7 @@ npm install --prefix /path/to/target-repo/.github/skills/fact-index-update
 ## Skills
 
 1. **`code-to-json`** ([skills/code-to-json/SKILL.md](./skills/code-to-json/SKILL.md)) — **Bootstrap Skill**:
-   * Scans an unindexed repository (`scan`), builds exhaustive public + private JS AST symbols (`calls`, `refs`, `env_keys`, constants, docstrings), guides bottom-up semantic `patch` enrichment with mandatory concrete `data` values, optionally runs initial multi-repo `link`, and runs `validate --strict`.
+   * Scans an unindexed repository (`scan`) across **TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`) and JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`)**, resolving `tsconfig.json` `paths`, `NodeNext` `.js`->`.ts` imports, and barrel re-exports; extracts exhaustive public + internal/private AST symbols (`function`, `method`, `class`, `interface`, `type`, `enum`, `namespace`, `property`, `constant`, object helpers, `calls`, `refs`, `env_keys`, docstrings); and enforces 100% file, symbol, `process.env`, and directory completeness via `todo` + `validate --strict`.
 2. **`fact-index-update`** ([skills/fact-index-update/SKILL.md](./skills/fact-index-update/SKILL.md)) — **Incremental PR & Cross-Repo Update Skill**:
    * Synchronizes an existing `fact_index.json` (`sync` + optional `link`), automatically shifts line numbers on unchanged symbols via `hash`, migrates renamed files, deterministically cascades `stale: true` across AST `calls`/`refs`, `fact.data` chains, and cross-repo `target_hash` links, orders `todo` topologically by `dependency_depth`, and enforces surgical `patch` + `validate --strict` updates.
 

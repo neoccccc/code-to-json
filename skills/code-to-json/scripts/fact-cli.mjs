@@ -25,9 +25,10 @@ Commands:
   status    Print coverage and staleness summary for fact_index.json
               --index <file>      Path to fact_index.json (default: ./fact_index.json)
 
-  todo      List unenriched or stale files, symbols, and facts for agent pass
+  todo      List unenriched or stale files, symbols, and facts in directory batches
               --index <file>      Path to fact_index.json (default: ./fact_index.json)
-              --limit <n>         Max files/symbols returned (default: 50)
+              --limit <n>         Max files per batch (default: 15)
+              --dir <prefix>      Filter queue to a specific directory subtree (for parallel batches)
 
   patch     Apply semantic summaries, facts, and links to fact_index.json
               --index <file>      Path to fact_index.json (default: ./fact_index.json)
@@ -83,6 +84,7 @@ async function main() {
       index: { type: 'string' },
       input: { type: 'string' },
       limit: { type: 'string' },
+      dir: { type: 'string' },
       strict: { type: 'boolean', default: false },
       'no-overwrite': { type: 'boolean', default: false },
       section: { type: 'string' },
@@ -148,8 +150,8 @@ async function main() {
   if (command === 'todo') {
     const indexPath = path.resolve(values.index || './fact_index.json');
     const index = readJsonFile(indexPath);
-    const limit = values.limit ? Number.parseInt(values.limit, 10) : 50;
-    printJson(buildTodo(index, { limit }));
+    const limit = values.limit ? Number.parseInt(values.limit, 10) : 15;
+    printJson(buildTodo(index, { limit, dir: values.dir || null }));
     return;
   }
 

@@ -10,7 +10,7 @@ import {
   toPosixPath,
   uniqueSorted,
 } from './canonical.mjs';
-import { parseJavaScriptFile } from './js-ast.mjs';
+import { getAstDialectForPath, parseCodeFile } from './js-ast.mjs';
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -34,7 +34,16 @@ const IGNORED_FILES = new Set([
   '.DS_Store',
 ]);
 
-const JS_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.jsx']);
+const CODE_EXTENSIONS = new Set([
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.jsx',
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+]);
 
 const EXT_LANGUAGE_MAP = new Map([
   ['.js', 'javascript'],
@@ -98,9 +107,8 @@ function detectLanguage(posixRelPath) {
   return EXT_LANGUAGE_MAP.get(ext) || 'other';
 }
 
-export function isJavaScriptFile(posixRelPath) {
-  const ext = path.posix.extname(posixRelPath).toLowerCase();
-  return JS_EXTENSIONS.has(ext);
+export function isAstSupportedCodeFile(posixRelPath) {
+  return Boolean(getAstDialectForPath(posixRelPath));
 }
 
 function countLines(text) {
@@ -249,33 +257,199 @@ function extractPackageJsonMetadata(repoRoot, relFiles) {
   return { packages, dependencies, scripts: rootScripts, rootPkgName };
 }
 
-function resolveRelativeImport(importerPosixPath, specSource, knownRelFilesSet) {
-  if (!specSource.startsWith('./') && !specSource.startsWith('../') && specSource !== '.') {
+function stripJsonCommentsAndTrailingCommas(rawText) {
+  // Tokenize strings vs // and /* */ comments safely without mangling URLs inside strings
+  let out = '';
+  let i = 0;
+  let inString = false;
+  let escaped = false;
+  while (i < rawText.length) {
+    const ch = rawText[i];
+    const next = rawText[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < rawText.length && rawText[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < rawText.length && !(rawText[i] === '*' && rawText[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function loadTsConfigPaths(repoRoot, knownRelFilesSet) {
+  if (!knownRelFilesSet.has('tsconfig.json')) return null;
+  try {
+    const raw = fs.readFileSync(path.join(repoRoot, 'tsconfig.json'), 'utf8');
+    const parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(raw));
+    const co = parsed.compilerOptions || {};
+    const baseUrl = co.baseUrl ? toPosixPath(path.posix.normalize(co.baseUrl)) : '.';
+    const rawPaths = co.paths && typeof co.paths === 'object' ? co.paths : {};
+    const rules = [];
+    for (const [pattern, targets] of Object.entries(rawPaths)) {
+      if (!Array.isArray(targets) || targets.length === 0) continue;
+      const starIdx = pattern.indexOf('*');
+      rules.push({
+        pattern,
+        hasWildcard: starIdx !== -1,
+        prefix: starIdx !== -1 ? pattern.slice(0, starIdx) : pattern,
+        suffix: starIdx !== -1 ? pattern.slice(starIdx + 1) : '',
+        targets: targets.filter((t) => typeof t === 'string'),
+      });
+    }
+    return { baseUrl: baseUrl === '' ? '.' : baseUrl, hasExplicitBaseUrl: Boolean(co.baseUrl), rules };
+  } catch {
     return null;
   }
-  const baseDir = path.posix.dirname(importerPosixPath);
-  const joined = path.posix.normalize(path.posix.join(baseDir, specSource));
+}
 
-  const candidates = [
-    joined,
-    `${joined}.js`,
-    `${joined}.mjs`,
-    `${joined}.cjs`,
-    `${joined}.jsx`,
-    `${joined}/index.js`,
-    `${joined}/index.mjs`,
-    `${joined}/index.cjs`,
-  ];
+function probeCandidatePath(joinedBase, knownRelFilesSet) {
+  const candidates = [joinedBase];
+
+  // TypeScript NodeNext extension remapping (`./foo.js` -> `./foo.ts` / `./foo.tsx` / `./foo.d.ts`)
+  if (joinedBase.endsWith('.js')) {
+    const stem = joinedBase.slice(0, -3);
+    candidates.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.d.ts`, `${stem}.jsx`);
+  } else if (joinedBase.endsWith('.mjs')) {
+    const stem = joinedBase.slice(0, -4);
+    candidates.push(`${stem}.mts`, `${stem}.d.mts`);
+  } else if (joinedBase.endsWith('.cjs')) {
+    const stem = joinedBase.slice(0, -4);
+    candidates.push(`${stem}.cts`, `${stem}.d.cts`);
+  } else if (joinedBase.endsWith('.jsx')) {
+    const stem = joinedBase.slice(0, -4);
+    candidates.push(`${stem}.tsx`);
+  } else {
+    candidates.push(
+      `${joinedBase}.ts`,
+      `${joinedBase}.tsx`,
+      `${joinedBase}.mts`,
+      `${joinedBase}.cts`,
+      `${joinedBase}.d.ts`,
+      `${joinedBase}.js`,
+      `${joinedBase}.mjs`,
+      `${joinedBase}.cjs`,
+      `${joinedBase}.jsx`,
+      `${joinedBase}/index.ts`,
+      `${joinedBase}/index.tsx`,
+      `${joinedBase}/index.mts`,
+      `${joinedBase}/index.js`,
+      `${joinedBase}/index.mjs`,
+      `${joinedBase}/index.cjs`
+    );
+  }
 
   for (const cand of candidates) {
-    if (knownRelFilesSet.has(cand)) {
-      return makeFileId(cand);
+    const norm = cand.replace(/^\.\//, '');
+    if (knownRelFilesSet.has(norm)) {
+      return makeFileId(norm);
     }
   }
   return null;
 }
 
-function resolveRawItemToSymbolId(raw, sym, relPath, parsed, selfLookup, fileSymbolLookup, knownRelFilesSet) {
+function resolveModuleImport(importerPosixPath, specSource, knownRelFilesSet, tsConfig = null) {
+  if (!specSource) return null;
+
+  if (specSource.startsWith('./') || specSource.startsWith('../') || specSource === '.') {
+    const baseDir = path.posix.dirname(importerPosixPath);
+    const joined = path.posix.normalize(path.posix.join(baseDir, specSource));
+    return probeCandidatePath(joined, knownRelFilesSet);
+  }
+
+  if (tsConfig) {
+    for (const rule of tsConfig.rules) {
+      if (rule.hasWildcard) {
+        if (
+          specSource.startsWith(rule.prefix) &&
+          specSource.endsWith(rule.suffix) &&
+          specSource.length >= rule.prefix.length + rule.suffix.length
+        ) {
+          const captured = specSource.slice(
+            rule.prefix.length,
+            specSource.length - rule.suffix.length
+          );
+          for (const targetTpl of rule.targets) {
+            const expanded = targetTpl.replace('*', captured);
+            const joined = path.posix.normalize(path.posix.join(tsConfig.baseUrl, expanded));
+            const hit = probeCandidatePath(joined, knownRelFilesSet);
+            if (hit) return hit;
+          }
+        }
+      } else if (specSource === rule.pattern) {
+        for (const targetTpl of rule.targets) {
+          const joined = path.posix.normalize(path.posix.join(tsConfig.baseUrl, targetTpl));
+          const hit = probeCandidatePath(joined, knownRelFilesSet);
+          if (hit) return hit;
+        }
+      }
+    }
+
+    if (tsConfig.hasExplicitBaseUrl && !specSource.startsWith('node:')) {
+      const joined = path.posix.normalize(path.posix.join(tsConfig.baseUrl, specSource));
+      const hit = probeCandidatePath(joined, knownRelFilesSet);
+      if (hit) return hit;
+    }
+  }
+
+  return null;
+}
+
+function resolveExportedSymbolThroughBarrels(targetFileId, symbolName, fileSymbolLookup, reexportsByFile, depth = 0) {
+  if (depth > 4 || !targetFileId) return null;
+  const lookup = fileSymbolLookup.get(targetFileId);
+  if (lookup) {
+    const direct = lookup.exportedByName.get(symbolName) || lookup.topLevelByName.get(symbolName);
+    if (direct) return direct;
+  }
+  // Follow `export { X } from './sub'` and `export * from './sub'` barrel re-exports
+  for (const reexpFileId of reexportsByFile.get(targetFileId) || []) {
+    const hit = resolveExportedSymbolThroughBarrels(
+      reexpFileId,
+      symbolName,
+      fileSymbolLookup,
+      reexportsByFile,
+      depth + 1
+    );
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function resolveRawItemToSymbolId(
+  raw,
+  sym,
+  relPath,
+  parsed,
+  selfLookup,
+  fileSymbolLookup,
+  reexportsByFile,
+  knownRelFilesSet,
+  tsConfig
+) {
   if (raw.type === 'this_member' && sym.enclosingClass) {
     const targetQual = `${sym.enclosingClass}.${raw.name}`;
     return selfLookup?.allByQualified.get(targetQual) || null;
@@ -291,13 +465,13 @@ function resolveRawItemToSymbolId(raw, sym, relPath, parsed, selfLookup, fileSym
     }
     const binding = parsed.localImportBindings.get(raw.name);
     if (binding) {
-      const targetFileId = resolveRelativeImport(relPath, binding.source, knownRelFilesSet);
-      if (targetFileId && fileSymbolLookup.has(targetFileId)) {
-        const targetLookup = fileSymbolLookup.get(targetFileId);
-        return (
-          targetLookup.exportedByName.get(binding.importedName) ||
-          targetLookup.topLevelByName.get(binding.importedName) ||
-          null
+      const targetFileId = resolveModuleImport(relPath, binding.source, knownRelFilesSet, tsConfig);
+      if (targetFileId) {
+        return resolveExportedSymbolThroughBarrels(
+          targetFileId,
+          binding.importedName,
+          fileSymbolLookup,
+          reexportsByFile
         );
       }
     }
@@ -305,15 +479,21 @@ function resolveRawItemToSymbolId(raw, sym, relPath, parsed, selfLookup, fileSym
   }
 
   if (raw.type === 'member' || raw.type === 'new_member') {
+    // 1. Check same-file object/namespace/static class member (`helpers.compute`, `Utils.innerHelper`)
+    const localMemberQual = `${raw.object}.${raw.property}`;
+    if (selfLookup?.allByQualified.has(localMemberQual)) {
+      return selfLookup.allByQualified.get(localMemberQual);
+    }
+    // 2. Check imported namespace / CommonJS binding
     const binding = parsed.localImportBindings.get(raw.object);
     if (binding) {
-      const targetFileId = resolveRelativeImport(relPath, binding.source, knownRelFilesSet);
-      if (targetFileId && fileSymbolLookup.has(targetFileId)) {
-        const targetLookup = fileSymbolLookup.get(targetFileId);
-        return (
-          targetLookup.exportedByName.get(raw.property) ||
-          targetLookup.topLevelByName.get(raw.property) ||
-          null
+      const targetFileId = resolveModuleImport(relPath, binding.source, knownRelFilesSet, tsConfig);
+      if (targetFileId) {
+        return resolveExportedSymbolThroughBarrels(
+          targetFileId,
+          raw.property,
+          fileSymbolLookup,
+          reexportsByFile
         );
       }
     }
@@ -323,8 +503,9 @@ function resolveRawItemToSymbolId(raw, sym, relPath, parsed, selfLookup, fileSym
   return null;
 }
 
-function resolveSymbolCallsAndRefs(parsedByFile, knownRelFilesSet) {
+function resolveSymbolCallsAndRefs(parsedByFile, knownRelFilesSet, tsConfig) {
   const fileSymbolLookup = new Map();
+  const reexportsByFile = new Map();
 
   for (const [relPath, parsed] of parsedByFile.entries()) {
     const fileId = makeFileId(relPath);
@@ -345,6 +526,14 @@ function resolveSymbolCallsAndRefs(parsedByFile, knownRelFilesSet) {
     }
 
     fileSymbolLookup.set(fileId, { exportedByName, allByQualified, topLevelByName });
+
+    // Record potential barrel re-export targets
+    const reexpTargets = [];
+    for (const imp of parsed.imports || []) {
+      const resolved = resolveModuleImport(relPath, imp.source, knownRelFilesSet, tsConfig);
+      if (resolved) reexpTargets.push(resolved);
+    }
+    reexportsByFile.set(fileId, reexpTargets);
   }
 
   for (const [relPath, parsed] of parsedByFile.entries()) {
@@ -361,7 +550,9 @@ function resolveSymbolCallsAndRefs(parsedByFile, knownRelFilesSet) {
           parsed,
           selfLookup,
           fileSymbolLookup,
-          knownRelFilesSet
+          reexportsByFile,
+          knownRelFilesSet,
+          tsConfig
         );
         if (symHit) {
           resolvedCalls.push(symHit);
@@ -387,7 +578,9 @@ function resolveSymbolCallsAndRefs(parsedByFile, knownRelFilesSet) {
           parsed,
           selfLookup,
           fileSymbolLookup,
-          knownRelFilesSet
+          reexportsByFile,
+          knownRelFilesSet,
+          tsConfig
         );
         if (symHit && symHit !== sym.id) {
           resolvedRefs.push(symHit);
@@ -442,13 +635,14 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
   }
 
   const knownRelSet = new Set(textFiles.map((f) => f.rel));
+  const tsConfig = loadTsConfigPaths(absRoot, knownRelSet);
   const { snapshot, repoMeta } = getSnapshotAndRepoHeader(
     absRoot,
     textFiles.map((f) => f.rel),
     repoId
   );
 
-  const parsedJsByFile = new Map();
+  const parsedCodeByFile = new Map();
   const files = [];
   const languagesSet = new Set();
 
@@ -458,14 +652,14 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
     if (language !== 'other') languagesSet.add(language);
     const lines = countLines(text);
 
-    if (isJavaScriptFile(item.rel)) {
-      const parsed = await parseJavaScriptFile(item.rel, text);
-      parsedJsByFile.set(item.rel, parsed);
+    if (isAstSupportedCodeFile(item.rel)) {
+      const parsed = await parseCodeFile(item.rel, text);
+      parsedCodeByFile.set(item.rel, parsed);
 
       const resolvedImports = parsed.imports.map((imp) => ({
         source: imp.source,
         specifiers: imp.specifiers,
-        resolved_file: resolveRelativeImport(item.rel, imp.source, knownRelSet),
+        resolved_file: resolveModuleImport(item.rel, imp.source, knownRelSet, tsConfig),
       }));
 
       files.push({
@@ -496,10 +690,10 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
     }
   }
 
-  resolveSymbolCallsAndRefs(parsedJsByFile, knownRelSet);
+  resolveSymbolCallsAndRefs(parsedCodeByFile, knownRelSet, tsConfig);
 
   const symbols = [];
-  for (const parsed of parsedJsByFile.values()) {
+  for (const parsed of parsedCodeByFile.values()) {
     for (const sym of parsed.rawSymbols) {
       symbols.push({
         id: sym.id,

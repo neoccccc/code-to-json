@@ -148,9 +148,11 @@
               "class",
               "constant",
               "variable",
+              "property",
               "interface",
               "type",
-              "enum"
+              "enum",
+              "namespace"
             ]
           },
           "exported": { "type": "boolean" },

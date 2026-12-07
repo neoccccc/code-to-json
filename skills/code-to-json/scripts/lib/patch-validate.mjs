@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   FACT_CATEGORIES,
   FACT_ID_REGEX,
@@ -6,6 +7,90 @@ import {
   hashFactContent,
   uniqueSorted,
 } from './canonical.mjs';
+
+const PROSE_OR_META_LANGUAGES = new Set(['markdown', 'other']);
+const VALUE_BEARING_SYMBOL_KINDS = new Set(['constant', 'variable', 'property']);
+
+export function fileRequiresSummary(file) {
+  return !PROSE_OR_META_LANGUAGES.has(file.language || 'other');
+}
+
+export function symbolRequiresSummary(sym) {
+  if (sym.docstring && sym.docstring.trim().length > 0) return false;
+  if (VALUE_BEARING_SYMBOL_KINDS.has(sym.kind) && sym.value !== null && sym.value !== undefined) {
+    return false;
+  }
+  return true;
+}
+
+export function computeCompletenessGaps(index) {
+  const files = index.files || [];
+  const symbols = index.symbols || [];
+  const facts = index.facts || [];
+
+  const unsummarizedFiles = files.filter(
+    (f) => fileRequiresSummary(f) && (!f.summary || !f.summary.trim())
+  );
+
+  const undocumentedSymbols = symbols.filter(
+    (s) => symbolRequiresSummary(s) && (!s.summary || !s.summary.trim())
+  );
+
+  // Collect all `process.env.<KEY>` keys read in code vs documented in `config` facts
+  const allEnvKeys = new Map(); // envKey -> Set<filePath>
+  for (const f of files) {
+    for (const k of f.env_keys || []) {
+      if (!allEnvKeys.has(k)) allEnvKeys.set(k, new Set());
+      allEnvKeys.get(k).add(f.path);
+    }
+  }
+  const documentedConfigKeys = new Set();
+  for (const fact of facts) {
+    if (fact.category === 'config' && Array.isArray(fact.data?.keys)) {
+      for (const k of fact.data.keys) {
+        documentedConfigKeys.add(String(k).trim());
+      }
+    }
+  }
+  const uncoveredEnvKeys = [...allEnvKeys.keys()]
+    .filter((k) => !documentedConfigKeys.has(k))
+    .sort()
+    .map((k) => ({ key: k, files: [...allEnvKeys.get(k)].sort() }));
+
+  // Collect all source code directories vs directories cited by at least one `fact`
+  const codeDirs = new Map(); // dir -> fileCount
+  for (const f of files) {
+    if (f.language === 'javascript' || f.language === 'typescript') {
+      const dir = path.posix.dirname(f.path);
+      codeDirs.set(dir, (codeDirs.get(dir) || 0) + 1);
+    }
+  }
+
+  const filePathById = new Map(files.map((f) => [f.id, f.path]));
+  const coveredDirs = new Set();
+  for (const fact of facts) {
+    for (const src of fact.sources || []) {
+      const p = filePathById.get(src.file);
+      if (p) coveredDirs.add(path.posix.dirname(p));
+    }
+    for (const embFileId of extractEmbeddedIdsFromData(fact.data).files) {
+      const p = filePathById.get(embFileId);
+      if (p) coveredDirs.add(path.posix.dirname(p));
+    }
+  }
+
+  const uncoveredDirectories = [...codeDirs.entries()]
+    .filter(([dir]) => !coveredDirs.has(dir))
+    .map(([dir, codeFileCount]) => ({ directory: dir, code_files: codeFileCount }))
+    .sort((a, b) => (a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0));
+
+  return {
+    unsummarizedFiles,
+    undocumentedSymbols,
+    uncoveredEnvKeys,
+    uncoveredDirectories,
+  };
+}
 
 function isPlainNonEmptyObject(val) {
   return Boolean(val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0);
@@ -492,8 +577,52 @@ export function validateIndex(index, { strict = false } = {}) {
     }
   }
 
-  if (strict && (index.facts || []).length === 0) {
-    warnings.push('No semantic facts recorded in facts[].');
+  if (strict) {
+    if ((index.facts || []).length === 0) {
+      errors.push('Strict validation failed: facts[] is empty.');
+    }
+
+    const gaps = computeCompletenessGaps(index);
+
+    if (gaps.unsummarizedFiles.length > 0) {
+      const sample = gaps.unsummarizedFiles
+        .slice(0, 12)
+        .map((f) => f.id)
+        .join(', ');
+      errors.push(
+        `Strict completeness gate: ${gaps.unsummarizedFiles.length} code/config file(s) are missing summary (${sample}${gaps.unsummarizedFiles.length > 12 ? ', ...' : ''}).`
+      );
+    }
+
+    if (gaps.undocumentedSymbols.length > 0) {
+      const sample = gaps.undocumentedSymbols
+        .slice(0, 12)
+        .map((s) => s.id)
+        .join(', ');
+      errors.push(
+        `Strict completeness gate: ${gaps.undocumentedSymbols.length} public/private symbol(s) are missing summary/docstring (${sample}${gaps.undocumentedSymbols.length > 12 ? ', ...' : ''}).`
+      );
+    }
+
+    if (gaps.uncoveredEnvKeys.length > 0) {
+      const sample = gaps.uncoveredEnvKeys
+        .slice(0, 12)
+        .map((e) => `${e.key} (${e.files[0]})`)
+        .join(', ');
+      errors.push(
+        `Strict completeness gate: ${gaps.uncoveredEnvKeys.length} process.env key(s) lack a 'config' fact in facts[] (${sample}${gaps.uncoveredEnvKeys.length > 12 ? ', ...' : ''}).`
+      );
+    }
+
+    if (gaps.uncoveredDirectories.length > 0) {
+      const sample = gaps.uncoveredDirectories
+        .slice(0, 12)
+        .map((d) => `${d.directory} (${d.code_files} files)`)
+        .join(', ');
+      errors.push(
+        `Strict completeness gate: ${gaps.uncoveredDirectories.length} source directory/module(s) have 0 facts in facts[] (${sample}${gaps.uncoveredDirectories.length > 12 ? ', ...' : ''}).`
+      );
+    }
   }
 
   return {

@@ -7,6 +7,11 @@ import {
   hashFactContent,
   uniqueSorted,
 } from './canonical.mjs';
+import {
+  computeCompletenessGaps,
+  fileRequiresSummary,
+  symbolRequiresSummary,
+} from './patch-validate.mjs';
 
 function normalizeTemplateIdentifier(idStr) {
   if (typeof idStr !== 'string') return '';
@@ -295,6 +300,8 @@ export function buildStatus(index) {
     crossRepoLinks += (fact.links || []).length;
   }
 
+  const gaps = computeCompletenessGaps(index);
+
   return {
     repo_id: index.repo?.id,
     commit: index.snapshot?.commit,
@@ -302,11 +309,13 @@ export function buildStatus(index) {
     files: {
       total: filesTotal,
       summarized: filesSummarized,
+      unsummarized_required: gaps.unsummarizedFiles.length,
       stale: filesStale,
     },
     symbols: {
       total: symbolsTotal,
       documented: symbolsDocumented,
+      undocumented_required: gaps.undocumentedSymbols.length,
       stale: symbolsStale,
     },
     facts: {
@@ -314,11 +323,13 @@ export function buildStatus(index) {
       stale: factsStale,
       by_category: byCategory,
       cross_repo_links: crossRepoLinks,
+      uncovered_directories: gaps.uncoveredDirectories.length,
+      uncovered_env_keys: gaps.uncoveredEnvKeys.length,
     },
   };
 }
 
-export function buildTodo(index, { limit = 50 } = {}) {
+export function buildTodo(index, { limit = 15, dir = null } = {}) {
   const staleFactList = (index.facts || []).filter((f) => f.stale);
   const staleFactSet = new Set(staleFactList.map((f) => f.id));
   const staleDepsByFact = new Map();
@@ -353,53 +364,97 @@ export function buildTodo(index, { limit = 50 } = {}) {
     }))
     .sort((a, b) => a.dependency_depth - b.dependency_depth || compareStrings(a.id, b.id));
 
-  const filesNeedingAttention = (index.files || []).filter(
-    (f) => f.stale || f.summary === null
-  );
+  const gaps = computeCompletenessGaps(index);
+  const normDirPrefix = dir ? dir.replace(/^\.\//, '').replace(/\/+$/, '') : null;
+  const matchesDir = (relPath) => {
+    if (!normDirPrefix) return true;
+    return relPath === normDirPrefix || relPath.startsWith(`${normDirPrefix}/`);
+  };
 
-  const groupedByDir = {};
-  for (const f of filesNeedingAttention.slice(0, limit)) {
-    const dir = path.posix.dirname(f.path);
-    if (!groupedByDir[dir]) groupedByDir[dir] = [];
-    groupedByDir[dir].push({
-      id: f.id,
-      language: f.language,
-      lines: f.lines,
-      stale: f.stale,
-      has_summary: Boolean(f.summary),
-      exports: f.exports,
-      env_keys: f.env_keys,
-    });
-  }
+  const allSymbolsNeedingAttention = (index.symbols || []).filter((s) => {
+    const relPath = s.file.replace(/^file:/, '');
+    if (!matchesDir(relPath)) return false;
+    return s.stale || (symbolRequiresSummary(s) && (!s.summary || !s.summary.trim()));
+  });
 
-  // Prioritize stale symbols, then exported or multi-line functions/classes/methods missing both docstring & summary
-  const symbolsNeedingAttention = (index.symbols || [])
-    .filter((s) => {
-      if (s.stale) return true;
-      if (s.summary || s.docstring) return false;
-      if (s.value !== null && !s.exported) return false;
-      const lineSpan = s.lines[1] - s.lines[0] + 1;
-      return s.exported || s.kind !== 'constant' || lineSpan > 2;
-    })
-    .slice(0, limit)
-    .map((s) => ({
+  const symbolsByFileId = new Map();
+  for (const s of allSymbolsNeedingAttention) {
+    if (!symbolsByFileId.has(s.file)) symbolsByFileId.set(s.file, []);
+    symbolsByFileId.get(s.file).push({
       id: s.id,
-      file: s.file,
       kind: s.kind,
       exported: s.exported,
       lines: s.lines,
       stale: s.stale,
       signature: s.signature,
-    }));
+    });
+  }
+
+  const uncoveredDirSet = new Set(gaps.uncoveredDirectories.map((d) => d.directory));
+
+  // Include a file in the queue if:
+  // 1) file is stale, 2) file requires summary & lacks one, 3) file has undocumented/stale symbols, OR 4) file sits in an uncovered directory!
+  const filesNeedingAttention = (index.files || []).filter((f) => {
+    if (!matchesDir(f.path)) return false;
+    const fDir = path.posix.dirname(f.path);
+    return (
+      f.stale ||
+      (fileRequiresSummary(f) && (!f.summary || !f.summary.trim())) ||
+      symbolsByFileId.has(f.id) ||
+      uncoveredDirSet.has(fDir)
+    );
+  });
+
+  const batchFiles = filesNeedingAttention.slice(0, limit);
+  const groupedByDir = {};
+  const batchSymbolsFlat = [];
+
+  for (const f of batchFiles) {
+    const fDir = path.posix.dirname(f.path);
+    if (!groupedByDir[fDir]) groupedByDir[fDir] = [];
+    const fileSyms = symbolsByFileId.get(f.id) || [];
+    for (const s of fileSyms) {
+      batchSymbolsFlat.push({ ...s, file: f.id });
+    }
+    groupedByDir[fDir].push({
+      id: f.id,
+      language: f.language,
+      lines: f.lines,
+      stale: f.stale,
+      needs_file_summary: fileRequiresSummary(f) && (!f.summary || !f.summary.trim()),
+      directory_needs_facts: uncoveredDirSet.has(fDir),
+      exports: f.exports,
+      env_keys: f.env_keys,
+      symbols_needing_summary: fileSyms,
+    });
+  }
 
   const missingCategories = FACT_CATEGORIES.filter(
     (cat) => !(index.facts || []).some((f) => f.category === cat)
   );
 
+  const isComplete =
+    staleFacts.length === 0 &&
+    gaps.unsummarizedFiles.length === 0 &&
+    gaps.undocumentedSymbols.length === 0 &&
+    gaps.uncoveredEnvKeys.length === 0 &&
+    gaps.uncoveredDirectories.length === 0 &&
+    (index.facts || []).length > 0;
+
   return {
+    progress: {
+      complete: isComplete,
+      stale_facts_remaining: staleFacts.length,
+      unsummarized_files_remaining: gaps.unsummarizedFiles.length,
+      undocumented_symbols_remaining: gaps.undocumentedSymbols.length,
+      uncovered_directories_remaining: gaps.uncoveredDirectories,
+      uncovered_env_keys_remaining: gaps.uncoveredEnvKeys,
+      files_in_current_batch: batchFiles.length,
+      total_files_in_queue: filesNeedingAttention.length,
+    },
     stale_facts: staleFacts,
     files_by_directory: groupedByDir,
-    symbols_to_summarize: symbolsNeedingAttention,
+    symbols_to_summarize: batchSymbolsFlat,
     categories_with_zero_facts: missingCategories,
     existing_fact_ids: (index.facts || []).map((f) => f.id),
   };
