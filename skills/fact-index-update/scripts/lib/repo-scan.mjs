@@ -672,6 +672,7 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
         exports: parsed.exports,
         env_keys: parsed.env_keys,
         summary: null,
+        details: null,
         stale: false,
       });
     } else {
@@ -685,6 +686,7 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
         exports: [],
         env_keys: [],
         summary: null,
+        details: null,
         stale: false,
       });
     }
@@ -705,11 +707,19 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
         lines: sym.lines,
         hash: sym.hash,
         signature: sym.signature,
+        params: sym.params || [],
+        return_type: sym.return_type ?? null,
+        async: Boolean(sym.async),
+        generator: Boolean(sym.generator),
         value: sym.value,
         docstring: sym.docstring,
         calls: sym.calls || [],
         refs: sym.refs || [],
+        throws: sym.throws || [],
+        env_keys: sym.env_keys || [],
+        branches: sym.branches ?? 0,
         summary: null,
+        details: null,
         stale: false,
       });
     }
@@ -779,9 +789,11 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
     if (prevSamePath) {
       if (prevSamePath.sha256 === file.sha256) {
         file.summary = prevSamePath.summary;
+        file.details = prevSamePath.details ? structuredClone(prevSamePath.details) : null;
         file.stale = Boolean(prevSamePath.stale);
       } else {
         file.summary = prevSamePath.summary;
+        file.details = prevSamePath.details ? structuredClone(prevSamePath.details) : null;
         file.stale = true;
         modifiedFiles.push(file.id);
       }
@@ -790,10 +802,12 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
       if (renameCandidates && renameCandidates.length > 0) {
         const matchedOld = renameCandidates.shift();
         file.summary = matchedOld.summary;
+        file.details = matchedOld.details ? structuredClone(matchedOld.details) : null;
         file.stale = Boolean(matchedOld.stale);
         renameOldIdToNewId.set(matchedOld.id, file.id);
         renamedFiles.push({ from: matchedOld.id, to: file.id });
       } else {
+        file.details = null;
         file.stale = true;
         addedFiles.push(file.id);
       }
@@ -822,19 +836,35 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
   const bodyOnlyChangedSymbols = new Set();
   const shiftedUnchangedSymbols = [];
 
+  const consumedOldIds = new Set();
+  const matchedFreshIds = new Set();
+
+  // Pass 1: Exact code matches (unchanged code, even if lines shifted or file renamed).
+  // Prefer matching exact ID first so overload/accessor collisions (`#x:method` vs `#x:method@2`) stay aligned.
   for (const sym of fresh.symbols) {
     const oldList = oldSymbolsByFile.get(sym.file) || [];
-
-    // 1. Exact qualified_name + kind + hash match (unchanged code, even if lines shifted!)
-    const exactCodeMatch = oldList.find(
-      (oldSym) =>
-        oldSym.qualified_name === sym.qualified_name &&
-        oldSym.kind === sym.kind &&
-        oldSym.hash === sym.hash
-    );
+    const exactCodeMatch =
+      oldList.find(
+        (oldSym) =>
+          !consumedOldIds.has(oldSym.id) &&
+          oldSym.id === sym.id &&
+          oldSym.qualified_name === sym.qualified_name &&
+          oldSym.kind === sym.kind &&
+          oldSym.hash === sym.hash
+      ) ||
+      oldList.find(
+        (oldSym) =>
+          !consumedOldIds.has(oldSym.id) &&
+          oldSym.qualified_name === sym.qualified_name &&
+          oldSym.kind === sym.kind &&
+          oldSym.hash === sym.hash
+      );
 
     if (exactCodeMatch) {
+      consumedOldIds.add(exactCodeMatch.id);
+      matchedFreshIds.add(sym.id);
       sym.summary = exactCodeMatch.summary;
+      sym.details = exactCodeMatch.details ? structuredClone(exactCodeMatch.details) : null;
       sym.stale = Boolean(exactCodeMatch.stale);
       if (exactCodeMatch.id !== sym.id) {
         oldSymbolRenameMap.set(exactCodeMatch.id, sym.id);
@@ -845,15 +875,33 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
       ) {
         shiftedUnchangedSymbols.push(sym.id);
       }
-      continue;
     }
+  }
+
+  // Pass 2: Modified or brand-new symbols among remaining unmatched symbols
+  for (const sym of fresh.symbols) {
+    if (matchedFreshIds.has(sym.id)) continue;
+    const oldList = oldSymbolsByFile.get(sym.file) || [];
 
     // 2. Same qualified_name + kind, but hash changed -> classify contract/value vs body-only change!
-    const modifiedMatch = oldList.find(
-      (oldSym) => oldSym.qualified_name === sym.qualified_name && oldSym.kind === sym.kind
-    );
+    const modifiedMatch =
+      oldList.find(
+        (oldSym) =>
+          !consumedOldIds.has(oldSym.id) &&
+          oldSym.id === sym.id &&
+          oldSym.qualified_name === sym.qualified_name &&
+          oldSym.kind === sym.kind
+      ) ||
+      oldList.find(
+        (oldSym) =>
+          !consumedOldIds.has(oldSym.id) &&
+          oldSym.qualified_name === sym.qualified_name &&
+          oldSym.kind === sym.kind
+      );
     if (modifiedMatch) {
+      consumedOldIds.add(modifiedMatch.id);
       sym.summary = modifiedMatch.summary;
+      sym.details = modifiedMatch.details ? structuredClone(modifiedMatch.details) : null;
       sym.stale = true;
       modifiedSymbols.push(sym.id);
       if (modifiedMatch.id !== sym.id) {
@@ -873,13 +921,14 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
     }
 
     // 3. Brand new symbol
+    sym.details = null;
     sym.stale = true;
     addedSymbols.push(sym.id);
   }
 
   const freshSymbolById = new Map(fresh.symbols.map((s) => [s.id, s]));
   const deletedSymbols = (existingIndex.symbols || [])
-    .filter((s) => !freshSymbolById.has(s.id) && !oldSymbolRenameMap.has(s.id))
+    .filter((s) => !consumedOldIds.has(s.id))
     .map((s) => s.id);
   const deletedSymbolSet = new Set(deletedSymbols);
 
@@ -958,6 +1007,17 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
       return out;
     }
     return val;
+  }
+
+  for (const file of fresh.files) {
+    if (file.details) {
+      file.details = migrateRenamedIdsInValue(file.details);
+    }
+  }
+  for (const sym of fresh.symbols) {
+    if (sym.details) {
+      sym.details = migrateRenamedIdsInValue(sym.details);
+    }
   }
 
   const modifiedFileSet = new Set(modifiedFiles);

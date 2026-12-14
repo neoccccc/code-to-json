@@ -2,6 +2,7 @@ import path from 'node:path';
 import {
   FACT_CATEGORIES,
   FACT_ID_REGEX,
+  INDEX_VERSION,
   canonicalizeIndex,
   extractEmbeddedIdsFromData,
   hashFactContent,
@@ -9,18 +10,198 @@ import {
 } from './canonical.mjs';
 
 const PROSE_OR_META_LANGUAGES = new Set(['markdown', 'other']);
-const VALUE_BEARING_SYMBOL_KINDS = new Set(['constant', 'variable', 'property']);
+const FILE_DETAIL_KEYS = new Set(['role', 'responsibilities', 'side_effects', 'internal_flow', 'notes']);
+const SYMBOL_DETAIL_KEYS = new Set([
+  'purpose',
+  'behavior',
+  'inputs',
+  'outputs',
+  'side_effects',
+  'errors',
+  'edge_cases',
+  'fields',
+  'state',
+  'invariants',
+]);
+const CALLABLE_SYMBOL_KINDS = new Set(['function', 'method', 'constructor']);
+const TYPE_LIKE_SYMBOL_KINDS = new Set(['interface', 'type', 'enum']);
+const PURPOSE_ONLY_SYMBOL_KINDS = new Set(['namespace', 'constant', 'variable', 'property']);
 
 export function fileRequiresSummary(file) {
   return !PROSE_OR_META_LANGUAGES.has(file.language || 'other');
 }
 
-export function symbolRequiresSummary(sym) {
-  if (sym.docstring && sym.docstring.trim().length > 0) return false;
-  if (VALUE_BEARING_SYMBOL_KINDS.has(sym.kind) && sym.value !== null && sym.value !== undefined) {
-    return false;
-  }
+export function symbolRequiresSummary(_sym) {
   return true;
+}
+
+function isPlainObject(val) {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+function isNonEmptyString(val) {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+function isStringArray(val) {
+  return Array.isArray(val) && val.every(isNonEmptyString);
+}
+
+function isPlainNonEmptyObject(val) {
+  return isPlainObject(val) && Object.keys(val).length > 0;
+}
+
+function isNonEmptyStringArray(val) {
+  return Array.isArray(val) && val.length > 0 && val.every(isNonEmptyString);
+}
+
+export function validateFileDetails(file, details) {
+  const errors = [];
+  if (!isPlainObject(details)) {
+    errors.push(`${file.id}: details must be a plain object.`);
+    return errors;
+  }
+
+  for (const key of Object.keys(details)) {
+    if (!FILE_DETAIL_KEYS.has(key)) {
+      errors.push(`${file.id}: unknown file detail key '${key}'.`);
+    }
+  }
+
+  if (!isNonEmptyString(details.role)) {
+    errors.push(`${file.id}: details.role must be a non-empty string.`);
+  }
+  if (!isNonEmptyStringArray(details.responsibilities)) {
+    errors.push(`${file.id}: details.responsibilities must be a non-empty string[].`);
+  }
+  if (details.side_effects !== undefined && !isStringArray(details.side_effects)) {
+    errors.push(`${file.id}: details.side_effects must be a string[] of non-empty strings.`);
+  }
+  if (details.notes !== undefined && !isStringArray(details.notes)) {
+    errors.push(`${file.id}: details.notes must be a string[] of non-empty strings.`);
+  }
+  if (details.internal_flow !== undefined && !isNonEmptyString(details.internal_flow)) {
+    errors.push(`${file.id}: details.internal_flow must be a non-empty string.`);
+  }
+
+  return errors;
+}
+
+export function validateSymbolDetails(sym, details) {
+  const errors = [];
+  if (!isPlainObject(details)) {
+    errors.push(`${sym.id}: details must be a plain object.`);
+    return errors;
+  }
+
+  for (const key of Object.keys(details)) {
+    if (!SYMBOL_DETAIL_KEYS.has(key)) {
+      errors.push(`${sym.id}: unknown symbol detail key '${key}'.`);
+    }
+  }
+
+  for (const key of ['purpose', 'outputs']) {
+    if (details[key] !== undefined && !isNonEmptyString(details[key])) {
+      errors.push(`${sym.id}: details.${key} must be a non-empty string.`);
+    }
+  }
+
+  for (const key of ['behavior', 'side_effects', 'errors', 'edge_cases', 'state', 'invariants']) {
+    if (details[key] !== undefined && !isStringArray(details[key])) {
+      errors.push(`${sym.id}: details.${key} must be a string[] of non-empty strings.`);
+    }
+  }
+
+  for (const key of ['inputs', 'fields']) {
+    if (details[key] !== undefined) {
+      if (!isPlainObject(details[key])) {
+        errors.push(`${sym.id}: details.${key} must be a plain object mapping names to non-empty strings.`);
+      } else {
+        for (const [entryKey, entryVal] of Object.entries(details[key])) {
+          if (!isNonEmptyString(entryVal)) {
+            errors.push(`${sym.id}: details.${key}['${entryKey}'] must be a non-empty string.`);
+          }
+        }
+      }
+    }
+  }
+
+  if (CALLABLE_SYMBOL_KINDS.has(sym.kind)) {
+    if (details.behavior === undefined || (Array.isArray(details.behavior) && details.behavior.length === 0)) {
+      errors.push(`${sym.id}: details.behavior must be a non-empty string[] for ${sym.kind}.`);
+    } else if (isNonEmptyStringArray(details.behavior)) {
+      const lineCount = (sym.lines?.[1] ?? 0) - (sym.lines?.[0] ?? 0) + 1;
+      const branches = sym.branches || 0;
+      if ((lineCount >= 15 || branches >= 2) && details.behavior.length < 2) {
+        errors.push(
+          `${sym.id}: details.behavior must have at least 2 items (lines=${lineCount}, branches=${branches}).`
+        );
+      }
+    }
+
+    const params = sym.params || [];
+    if (params.length > 0) {
+      if (!isPlainObject(details.inputs)) {
+        if (details.inputs === undefined) {
+          errors.push(`${sym.id}: details.inputs is required when symbol has params.`);
+        }
+      } else {
+        for (const p of params) {
+          if (!Object.prototype.hasOwnProperty.call(details.inputs, p.name)) {
+            errors.push(`${sym.id}: details.inputs is missing param '${p.name}'.`);
+          }
+        }
+      }
+    }
+
+    if ((sym.kind === 'function' || sym.kind === 'method') && details.outputs === undefined) {
+      errors.push(`${sym.id}: details.outputs must be a non-empty string for ${sym.kind}.`);
+    }
+
+    if (details.side_effects === undefined) {
+      errors.push(`${sym.id}: details.side_effects must be a string[] (use [] if pure).`);
+    }
+
+    if (details.errors === undefined) {
+      errors.push(`${sym.id}: details.errors must be a string[] (use [] if none).`);
+    } else if (Array.isArray(details.errors) && (sym.throws || []).length > 0 && details.errors.length < 1) {
+      errors.push(
+        `${sym.id}: details.errors must be non-empty when symbol throws (${(sym.throws || []).join(', ')}).`
+      );
+    }
+  } else if (TYPE_LIKE_SYMBOL_KINDS.has(sym.kind)) {
+    if (details.purpose === undefined) {
+      errors.push(`${sym.id}: details.purpose must be a non-empty string for ${sym.kind}.`);
+    }
+    if (!isPlainNonEmptyObject(details.fields) && !isNonEmptyStringArray(details.invariants)) {
+      errors.push(
+        `${sym.id}: ${sym.kind} details must include a non-empty 'fields' object or non-empty 'invariants' string[].`
+      );
+    }
+  } else if (sym.kind === 'class') {
+    if (details.purpose === undefined) {
+      errors.push(`${sym.id}: details.purpose must be a non-empty string for class.`);
+    }
+    if (details.state === undefined) {
+      errors.push(`${sym.id}: details.state must be a string[] (use [] if stateless).`);
+    }
+  } else if (PURPOSE_ONLY_SYMBOL_KINDS.has(sym.kind)) {
+    if (details.purpose === undefined) {
+      errors.push(`${sym.id}: details.purpose must be a non-empty string for ${sym.kind}.`);
+    }
+  }
+
+  const envKeys = sym.env_keys || [];
+  if (envKeys.length > 0) {
+    const serialized = JSON.stringify(details);
+    for (const envKey of envKeys) {
+      if (!serialized.includes(envKey)) {
+        errors.push(`${sym.id}: details must document env key '${envKey}'.`);
+      }
+    }
+  }
+
+  return errors;
 }
 
 export function computeCompletenessGaps(index) {
@@ -34,6 +215,14 @@ export function computeCompletenessGaps(index) {
 
   const undocumentedSymbols = symbols.filter(
     (s) => symbolRequiresSummary(s) && (!s.summary || !s.summary.trim())
+  );
+
+  const undetailedFiles = files.filter(
+    (f) => fileRequiresSummary(f) && (!f.details || validateFileDetails(f, f.details).length > 0)
+  );
+
+  const undetailedSymbols = symbols.filter(
+    (s) => symbolRequiresSummary(s) && (!s.details || validateSymbolDetails(s, s.details).length > 0)
   );
 
   // Collect all `process.env.<KEY>` keys read in code vs documented in `config` facts
@@ -87,17 +276,11 @@ export function computeCompletenessGaps(index) {
   return {
     unsummarizedFiles,
     undocumentedSymbols,
+    undetailedFiles,
+    undetailedSymbols,
     uncoveredEnvKeys,
     uncoveredDirectories,
   };
-}
-
-function isPlainNonEmptyObject(val) {
-  return Boolean(val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0);
-}
-
-function isNonEmptyStringArray(val) {
-  return Array.isArray(val) && val.length > 0 && val.every((x) => typeof x === 'string' && x.trim().length > 0);
 }
 
 export function validateFactDataByCategory(factId, category, data) {
@@ -182,7 +365,9 @@ export function validateFactDataByCategory(factId, category, data) {
  *
  * Supported patch keys:
  * - `file_summaries`: `{ "file:src/a.js": "Summary..." }`
+ * - `file_details`: `{ "file:src/a.js": { role, responsibilities, ... } }`
  * - `symbol_summaries`: `{ "sym:src/a.js#fn:function": "Summary..." }`
+ * - `symbol_details`: `{ "sym:src/a.js#fn:function": { purpose/behavior, ... } }`
  * - `facts`: `[ { id, category, statement, data, sources, links? } ]` (upserts by `id`, preserving manual links unless `links` explicitly passed)
  * - `delete_facts`: `[ "fact:..." ]`
  * - `add_links`: `[ { fact_id, repo, target_id, relation, origin?: "manual" } ]`
@@ -216,6 +401,10 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
       errors.push(`Unknown file ID in file_summaries: '${fileId}'`);
       continue;
     }
+    if (!isNonEmptyString(summary)) {
+      errors.push(`${fileId}: file_summaries entry must be a non-empty string.`);
+      continue;
+    }
     file.summary = summary;
     file.stale = false;
   }
@@ -227,7 +416,43 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
       errors.push(`Unknown symbol ID in symbol_summaries: '${symId}'`);
       continue;
     }
+    if (!isNonEmptyString(summary)) {
+      errors.push(`${symId}: symbol_summaries entry must be a non-empty string.`);
+      continue;
+    }
     sym.summary = summary;
+    sym.stale = false;
+  }
+
+  // 3b. File details
+  for (const [fileId, detailsObj] of Object.entries(patch.file_details || {})) {
+    const file = fileMap.get(fileId);
+    if (!file) {
+      errors.push(`Unknown file ID in file_details: '${fileId}'`);
+      continue;
+    }
+    const detailErrors = validateFileDetails(file, detailsObj);
+    if (detailErrors.length > 0) {
+      errors.push(...detailErrors);
+      continue;
+    }
+    file.details = detailsObj;
+    file.stale = false;
+  }
+
+  // 3c. Symbol details
+  for (const [symId, detailsObj] of Object.entries(patch.symbol_details || {})) {
+    const sym = symbolMap.get(symId);
+    if (!sym) {
+      errors.push(`Unknown symbol ID in symbol_details: '${symId}'`);
+      continue;
+    }
+    const detailErrors = validateSymbolDetails(sym, detailsObj);
+    if (detailErrors.length > 0) {
+      errors.push(...detailErrors);
+      continue;
+    }
+    sym.details = detailsObj;
     sym.stale = false;
   }
 
@@ -254,6 +479,11 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
 
     if (factMap.has(incoming.id) && !allowOverwriteFacts) {
       errors.push(`Fact ID '${incoming.id}' already exists (pass --upsert or update existing).`);
+      continue;
+    }
+
+    if (!isNonEmptyString(incoming.statement)) {
+      errors.push(`${incoming.id}: fact.statement must be a non-empty string.`);
       continue;
     }
 
@@ -309,6 +539,36 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
     }
     if (sourceErr) continue;
 
+    let linkErr = false;
+    if (incoming.links !== undefined) {
+      if (!Array.isArray(incoming.links)) {
+        errors.push(`${incoming.id}: fact.links must be an array.`);
+        linkErr = true;
+      } else {
+        for (const lnk of incoming.links) {
+          if (
+            !isPlainObject(lnk) ||
+            !isNonEmptyString(lnk.repo) ||
+            !isNonEmptyString(lnk.target_id) ||
+            !isNonEmptyString(lnk.relation)
+          ) {
+            errors.push(
+              `${incoming.id}: each entry in fact.links must be an object with non-empty strings repo, target_id, and relation.`
+            );
+            linkErr = true;
+            continue;
+          }
+          if (lnk.origin !== undefined && lnk.origin !== 'linked' && lnk.origin !== 'manual') {
+            errors.push(
+              `${incoming.id}: fact.links entry origin must be 'linked' or 'manual'.`
+            );
+            linkErr = true;
+          }
+        }
+      }
+    }
+    if (linkErr) continue;
+
     const existing = factMap.get(incoming.id);
     const preservedLinks = existing ? existing.links || [] : [];
     const mergedLinks = incoming.links !== undefined ? incoming.links : preservedLinks;
@@ -333,9 +593,35 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
 
   // 5. Add explicit / manual cross-repo links
   for (const linkItem of patch.add_links || []) {
+    if (!isPlainObject(linkItem)) {
+      errors.push('Invalid entry in add_links: expected object.');
+      continue;
+    }
     const targetFact = factMap.get(linkItem.fact_id);
     if (!targetFact) {
       errors.push(`Unknown fact_id in add_links: '${linkItem.fact_id}'`);
+      continue;
+    }
+    if (!isNonEmptyString(linkItem.repo) || !isNonEmptyString(linkItem.target_id)) {
+      errors.push(
+        `Invalid entry in add_links for '${linkItem.fact_id}': repo and target_id must be non-empty strings.`
+      );
+      continue;
+    }
+    if (linkItem.relation !== undefined && !isNonEmptyString(linkItem.relation)) {
+      errors.push(
+        `Invalid entry in add_links for '${linkItem.fact_id}': relation must be a non-empty string.`
+      );
+      continue;
+    }
+    if (
+      linkItem.origin !== undefined &&
+      linkItem.origin !== 'linked' &&
+      linkItem.origin !== 'manual'
+    ) {
+      errors.push(
+        `Invalid entry in add_links for '${linkItem.fact_id}': origin must be 'linked' or 'manual'.`
+      );
       continue;
     }
     targetFact.links = targetFact.links || [];
@@ -441,8 +727,8 @@ export function validateIndex(index, { strict = false } = {}) {
     return { ok: false, errors: ['Index root must be an object.'], warnings };
   }
 
-  if (index.version !== '0.1') {
-    errors.push(`Expected index.version '0.1', got '${index.version}'.`);
+  if (index.version !== INDEX_VERSION) {
+    errors.push(`Expected index.version '${INDEX_VERSION}', got '${index.version}'.`);
   }
 
   if (!index.repo?.id || !index.repo?.name) {
@@ -458,6 +744,9 @@ export function validateIndex(index, { strict = false } = {}) {
       errors.push(`Duplicate file ID '${file.id}'.`);
     }
     fileMap.set(file.id, file);
+    if (file.details !== null && file.details !== undefined) {
+      errors.push(...validateFileDetails(file, file.details));
+    }
     if (strict && file.stale) {
       errors.push(`Stale file in strict mode: '${file.id}'.`);
     }
@@ -489,6 +778,10 @@ export function validateIndex(index, { strict = false } = {}) {
           `Symbol '${sym.id}' has out-of-bounds lines [${start}, ${end}] (file has ${parentFile.lines} lines).`
         );
       }
+    }
+
+    if (sym.details !== null && sym.details !== undefined) {
+      errors.push(...validateSymbolDetails(sym, sym.details));
     }
 
     if (strict && sym.stale) {
@@ -600,7 +893,33 @@ export function validateIndex(index, { strict = false } = {}) {
         .map((s) => s.id)
         .join(', ');
       errors.push(
-        `Strict completeness gate: ${gaps.undocumentedSymbols.length} public/private symbol(s) are missing summary/docstring (${sample}${gaps.undocumentedSymbols.length > 12 ? ', ...' : ''}).`
+        `Strict completeness gate: ${gaps.undocumentedSymbols.length} public/private symbol(s) are missing summary (${sample}${gaps.undocumentedSymbols.length > 12 ? ', ...' : ''}).`
+      );
+    }
+
+    if (gaps.undetailedFiles.length > 0) {
+      const sample = gaps.undetailedFiles
+        .slice(0, 12)
+        .map((f) => {
+          const reason = f.details ? validateFileDetails(f, f.details)[0] : 'missing details';
+          return `${f.id} (${reason})`;
+        })
+        .join('; ');
+      errors.push(
+        `Strict completeness gate: ${gaps.undetailedFiles.length} code/config file(s) are missing or have invalid details (${sample}${gaps.undetailedFiles.length > 12 ? '; ...' : ''}).`
+      );
+    }
+
+    if (gaps.undetailedSymbols.length > 0) {
+      const sample = gaps.undetailedSymbols
+        .slice(0, 12)
+        .map((s) => {
+          const reason = s.details ? validateSymbolDetails(s, s.details)[0] : 'missing details';
+          return `${s.id} (${reason})`;
+        })
+        .join('; ');
+      errors.push(
+        `Strict completeness gate: ${gaps.undetailedSymbols.length} symbol(s) are missing or have invalid details (${sample}${gaps.undetailedSymbols.length > 12 ? '; ...' : ''}).`
       );
     }
 

@@ -1,6 +1,6 @@
-# `fact_index.json` Schema, ID Grammar, and `data` Rules (MVP)
+# `fact_index.json` Schema, ID Grammar, and `data` Rules (v0.2)
 
-This reference defines the canonical format of `fact_index.json` (version `0.1`), deterministic ID rules, and required `data` structures for `facts[]`.
+This reference defines the canonical format of `fact_index.json` (`version: "0.2"`), deterministic ID rules, structured `details` schemas, AST-backed validation rules, and required `data` structures for `facts[]`.
 
 Formal JSON Schema: [fact_index.schema.json](./fact_index.schema.json).
 
@@ -24,15 +24,43 @@ Inside a single repository's `fact_index.json`, IDs stay local (`sym:src/a.js#ru
 
 ## 2. Top-Level Sections
 
-1. **`snapshot`** — `commit` (git HEAD SHA or `null`), `dirty` (`boolean`), `generated_at` (ISO-8601).
-2. **`repo`** — `id`, `name`, `languages`, `packages` (published/workspace packages in this repo), `dependencies` (external & sibling-repo dependencies, with `resolved_repo` filled by `fact-cli link`), and `scripts` (from `package.json`).
-3. **`files[]`** — Deterministic file inventory sorted by `id`, including `sha256`, `language`, `lines`, `imports` (with `resolved_file` for internal JS imports), `exports`, `env_keys` (`process.env.<KEY>` accesses extracted from AST), `summary`, and `stale`.
-4. **`symbols[]`** — Exhaustive public + internal/private symbol table sorted by `id`, including `exported`, `lines: [start, end]`, `hash` (whitespace-normalized span SHA-256 for shift-tolerant PR updates), `signature`, literal `value` (for constants), `docstring` (verbatim leading comment), `calls` (resolved `sym:` IDs or external callee expressions), `refs` (resolved `sym:` IDs of imported/top-level constants, variables, functions, and base classes referenced inside the symbol's AST), `summary`, and `stale`.
-5. **`facts[]`** — Concrete, source-anchored codebase truths sorted by `id`.
+1. **`version`** — Schema version string (`"0.2"`).
+2. **`snapshot`** — `commit` (git HEAD SHA or `null`), `dirty` (`boolean`), `generated_at` (ISO-8601).
+3. **`repo`** — `id`, `name`, `languages`, `packages` (published/workspace packages in this repo), `dependencies` (external & sibling-repo dependencies, with `resolved_repo` filled by `fact-cli link`), and `scripts` (from `package.json`).
+4. **`files[]`** — Deterministic file inventory sorted by `id`, including `sha256`, `language`, `lines`, `imports` (with `resolved_file` for internal JS/TS imports), `exports`, `env_keys` (`process.env.<KEY>` accesses extracted from AST), `summary` (1–2 sentence overview), `details` (structured supporting specification object or `null`), and `stale`.
+5. **`symbols[]`** — Exhaustive public + internal/private symbol table sorted by `id`, including:
+   * `exported`, `lines: [start, end]`, `hash` (whitespace-normalized span SHA-256 for shift-tolerant PR updates), `signature`
+   * Deterministic AST metadata: `params` (`[{ name, type, default, optional, rest }]`), `return_type` (`string | null`), `async` (`boolean`), `generator` (`boolean`), `throws` (`string[]`), `env_keys` (`string[]`), and `branches` (`integer >= 0`)
+   * `value` (literal value for constants when primitive), `docstring` (verbatim leading comment)
+   * `calls` (resolved `sym:` IDs or external callee expressions), `refs` (resolved `sym:` IDs of imported/top-level constants, variables, functions, and base classes referenced inside the symbol's AST)
+   * `summary` (1–2 sentence overview), `details` (structured supporting specification object or `null`), and `stale`
+6. **`facts[]`** — Concrete, source-anchored codebase truths sorted by `id`.
 
 ---
 
-## 3. The 8 Flat Categories & Mandatory `data` Shapes
+## 3. Structured `file.details` & `symbol.details` Schemas and Strict Validation
+
+Both `summary` and `details` are required for 100% of code/config files (all languages except `markdown` and `other`) and 100% of symbols across all kinds (no primitive-value exemption).
+
+### `files[].details`
+* **Required**: `role` (non-empty `string`), `responsibilities` (non-empty `string[]`).
+* **Optional**: `side_effects` (`string[]`), `internal_flow` (non-empty `string`), `notes` (`string[]`).
+
+### `symbols[].details`
+Allowed keys: `purpose`, `behavior`, `inputs`, `outputs`, `side_effects`, `errors`, `edge_cases`, `fields`, `state`, `invariants`.
+
+| Symbol `kind` | Required Keys | Optional Keys | AST-Backed Strict Validation Rules |
+| :--- | :--- | :--- | :--- |
+| **`function`**, **`method`**, **`constructor`** | `behavior` (`string[]`), `side_effects` (`string[]`), `errors` (`string[]`); plus `outputs` (`string`, required for `function`/`method`) and `inputs` (`object`, required if `params.length > 0`) | `purpose`, `edge_cases`, `invariants` | `behavior.length >= 2` if `line_count >= 15` or AST `branches >= 2`; `inputs` must define a non-empty string for every AST `params[].name`; `errors` must be non-empty if AST `throws.length > 0` (use `[]` if none; `side_effects: []` if pure). |
+| **`interface`**, **`type`**, **`enum`** | `purpose` (`string`), plus non-empty `fields` (`object`) **or** non-empty `invariants` (`string[]`) | `edge_cases`, `fields`, `invariants` | `fields` maps member/field names to non-empty descriptions; at least one of `fields` or `invariants` must be non-empty. |
+| **`class`** | `purpose` (`string`), `state` (`string[]`) | `fields`, `invariants`, `side_effects`, `edge_cases` | `state` must be a `string[]` (use `[]` if stateless). |
+| **`constant`**, **`variable`**, **`property`**, **`namespace`** | `purpose` (`string`) | `fields`, `invariants`, `edge_cases`, `side_effects` | All symbols require both `summary` and `details.purpose` (no exemption for primitive literals). |
+
+* **Symbol `env_keys` coverage (all kinds):** Whenever AST `sym.env_keys` is non-empty, every key in `sym.env_keys` must be documented within `sym.details`.
+
+---
+
+## 4. The 8 Flat Categories & Mandatory `data` Shapes
 
 Every `fact` **must** include:
 * Non-empty `data` containing **concrete, verbatim values pulled from the cited `sources`** (never subjective ratings or empty `{}`).

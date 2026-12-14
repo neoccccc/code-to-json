@@ -11,6 +11,8 @@ import {
   computeCompletenessGaps,
   fileRequiresSummary,
   symbolRequiresSummary,
+  validateFileDetails,
+  validateSymbolDetails,
 } from './patch-validate.mjs';
 
 function normalizeTemplateIdentifier(idStr) {
@@ -278,15 +280,24 @@ export function linkLoadedIndexes(entries) {
 }
 
 export function buildStatus(index) {
-  const filesTotal = (index.files || []).length;
-  const filesSummarized = (index.files || []).filter((f) => Boolean(f.summary)).length;
-  const filesStale = (index.files || []).filter((f) => f.stale).length;
+  const files = index.files || [];
+  const symbols = index.symbols || [];
 
-  const symbolsTotal = (index.symbols || []).length;
-  const symbolsDocumented = (index.symbols || []).filter(
-    (s) => Boolean(s.summary || s.docstring || s.value !== null)
+  const filesTotal = files.length;
+  const filesSummarized = files.filter((f) => Boolean(f.summary && f.summary.trim())).length;
+  const filesDetailed = files.filter((f) =>
+    Boolean(f.details && validateFileDetails(f, f.details).length === 0)
   ).length;
-  const symbolsStale = (index.symbols || []).filter((s) => s.stale).length;
+  const filesStale = files.filter((f) => f.stale).length;
+
+  const symbolsTotal = symbols.length;
+  const symbolsDocumented = symbols.filter((s) =>
+    Boolean((s.summary && s.summary.trim()) || !symbolRequiresSummary(s))
+  ).length;
+  const symbolsDetailed = symbols.filter((s) =>
+    Boolean(s.details && validateSymbolDetails(s, s.details).length === 0)
+  ).length;
+  const symbolsStale = symbols.filter((s) => s.stale).length;
 
   const byCategory = {};
   for (const cat of FACT_CATEGORIES) {
@@ -310,12 +321,16 @@ export function buildStatus(index) {
       total: filesTotal,
       summarized: filesSummarized,
       unsummarized_required: gaps.unsummarizedFiles.length,
+      detailed: filesDetailed,
+      undetailed_required: gaps.undetailedFiles.length,
       stale: filesStale,
     },
     symbols: {
       total: symbolsTotal,
       documented: symbolsDocumented,
       undocumented_required: gaps.undocumentedSymbols.length,
+      detailed: symbolsDetailed,
+      undetailed_required: gaps.undetailedSymbols.length,
       stale: symbolsStale,
     },
     facts: {
@@ -329,7 +344,7 @@ export function buildStatus(index) {
   };
 }
 
-export function buildTodo(index, { limit = 15, dir = null } = {}) {
+export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {}) {
   const staleFactList = (index.facts || []).filter((f) => f.stale);
   const staleFactSet = new Set(staleFactList.map((f) => f.id));
   const staleDepsByFact = new Map();
@@ -371,41 +386,85 @@ export function buildTodo(index, { limit = 15, dir = null } = {}) {
     return relPath === normDirPrefix || relPath.startsWith(`${normDirPrefix}/`);
   };
 
-  const allSymbolsNeedingAttention = (index.symbols || []).filter((s) => {
-    const relPath = s.file.replace(/^file:/, '');
-    if (!matchesDir(relPath)) return false;
-    return s.stale || (symbolRequiresSummary(s) && (!s.summary || !s.summary.trim()));
-  });
-
   const symbolsByFileId = new Map();
-  for (const s of allSymbolsNeedingAttention) {
+  for (const s of index.symbols || []) {
+    const relPath = s.file.replace(/^file:/, '');
+    if (!matchesDir(relPath)) continue;
+    const needsSummary = symbolRequiresSummary(s) && (!s.summary || !s.summary.trim());
+    const detailErrors =
+      s.details !== null && s.details !== undefined ? validateSymbolDetails(s, s.details) : [];
+    const needsDetails = symbolRequiresSummary(s) && (!s.details || detailErrors.length > 0);
+    if (!(s.stale || needsSummary || needsDetails)) continue;
+
     if (!symbolsByFileId.has(s.file)) symbolsByFileId.set(s.file, []);
-    symbolsByFileId.get(s.file).push({
+    const symEntry = {
       id: s.id,
       kind: s.kind,
       exported: s.exported,
       lines: s.lines,
+      line_count: s.lines[1] - s.lines[0] + 1,
       stale: s.stale,
       signature: s.signature,
-    });
+      needs_summary: needsSummary,
+      needs_details: needsDetails,
+      detail_errors: detailErrors,
+      params: s.params || [],
+      return_type: s.return_type ?? null,
+      async: Boolean(s.async),
+      generator: Boolean(s.generator),
+      throws: s.throws || [],
+      env_keys: s.env_keys || [],
+      branches: s.branches || 0,
+    };
+    if (s.stale) {
+      symEntry.existing_summary = s.summary ?? null;
+      symEntry.existing_details = s.details ?? null;
+    }
+    symbolsByFileId.get(s.file).push(symEntry);
   }
 
   const uncoveredDirSet = new Set(gaps.uncoveredDirectories.map((d) => d.directory));
 
+  const fileMetaById = new Map();
   // Include a file in the queue if:
-  // 1) file is stale, 2) file requires summary & lacks one, 3) file has undocumented/stale symbols, OR 4) file sits in an uncovered directory!
+  // 1) file is stale, 2) file requires summary/details & lacks valid ones, 3) file has undocumented/undetailed/stale symbols, OR 4) file sits in an uncovered directory!
   const filesNeedingAttention = (index.files || []).filter((f) => {
     if (!matchesDir(f.path)) return false;
     const fDir = path.posix.dirname(f.path);
-    return (
+    const needsFileSummary = fileRequiresSummary(f) && (!f.summary || !f.summary.trim());
+    const fileDetailErrors =
+      f.details !== null && f.details !== undefined ? validateFileDetails(f, f.details) : [];
+    const needsFileDetails = fileRequiresSummary(f) && (!f.details || fileDetailErrors.length > 0);
+    const needsAttention =
       f.stale ||
-      (fileRequiresSummary(f) && (!f.summary || !f.summary.trim())) ||
+      needsFileSummary ||
+      needsFileDetails ||
       symbolsByFileId.has(f.id) ||
-      uncoveredDirSet.has(fDir)
-    );
+      uncoveredDirSet.has(fDir);
+    if (needsAttention) {
+      fileMetaById.set(f.id, {
+        needsFileSummary,
+        needsFileDetails,
+        fileDetailErrors,
+      });
+    }
+    return needsAttention;
   });
 
-  const batchFiles = filesNeedingAttention.slice(0, limit);
+  const batchFiles = [];
+  let cumLines = 0;
+  for (const f of filesNeedingAttention) {
+    const fileLines = f.lines || 0;
+    if (
+      batchFiles.length > 0 &&
+      (batchFiles.length >= limit || maxLines <= 0 || cumLines + fileLines > maxLines)
+    ) {
+      break;
+    }
+    batchFiles.push(f);
+    cumLines += fileLines;
+  }
+
   const groupedByDir = {};
   const batchSymbolsFlat = [];
 
@@ -416,17 +475,25 @@ export function buildTodo(index, { limit = 15, dir = null } = {}) {
     for (const s of fileSyms) {
       batchSymbolsFlat.push({ ...s, file: f.id });
     }
-    groupedByDir[fDir].push({
+    const meta = fileMetaById.get(f.id);
+    const fileEntry = {
       id: f.id,
       language: f.language,
       lines: f.lines,
       stale: f.stale,
-      needs_file_summary: fileRequiresSummary(f) && (!f.summary || !f.summary.trim()),
+      needs_file_summary: meta.needsFileSummary,
+      needs_file_details: meta.needsFileDetails,
+      detail_errors: meta.fileDetailErrors,
       directory_needs_facts: uncoveredDirSet.has(fDir),
       exports: f.exports,
       env_keys: f.env_keys,
       symbols_needing_summary: fileSyms,
-    });
+    };
+    if (f.stale) {
+      fileEntry.existing_summary = f.summary ?? null;
+      fileEntry.existing_details = f.details ?? null;
+    }
+    groupedByDir[fDir].push(fileEntry);
   }
 
   const missingCategories = FACT_CATEGORIES.filter(
@@ -437,6 +504,8 @@ export function buildTodo(index, { limit = 15, dir = null } = {}) {
     staleFacts.length === 0 &&
     gaps.unsummarizedFiles.length === 0 &&
     gaps.undocumentedSymbols.length === 0 &&
+    gaps.undetailedFiles.length === 0 &&
+    gaps.undetailedSymbols.length === 0 &&
     gaps.uncoveredEnvKeys.length === 0 &&
     gaps.uncoveredDirectories.length === 0 &&
     (index.facts || []).length > 0;
@@ -447,9 +516,12 @@ export function buildTodo(index, { limit = 15, dir = null } = {}) {
       stale_facts_remaining: staleFacts.length,
       unsummarized_files_remaining: gaps.unsummarizedFiles.length,
       undocumented_symbols_remaining: gaps.undocumentedSymbols.length,
+      undetailed_files_remaining: gaps.undetailedFiles.length,
+      undetailed_symbols_remaining: gaps.undetailedSymbols.length,
       uncovered_directories_remaining: gaps.uncoveredDirectories,
       uncovered_env_keys_remaining: gaps.uncoveredEnvKeys,
       files_in_current_batch: batchFiles.length,
+      lines_in_current_batch: cumLines,
       total_files_in_queue: filesNeedingAttention.length,
     },
     stale_facts: staleFacts,

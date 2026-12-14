@@ -1,14 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://code-to-json.local/schemas/fact_index.schema.json",
-  "title": "Codebase Fact Index (MVP)",
+  "title": "Codebase Fact Index (v0.2)",
   "description": "Single-source-of-truth codebase index combining deterministic AST/file facts with source-anchored semantic facts and cross-repo links.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "snapshot", "repo", "files", "symbols", "facts"],
   "properties": {
     "$schema": { "type": "string" },
-    "version": { "type": "string", "const": "0.1" },
+    "version": { "type": "string", "const": "0.2" },
     "snapshot": {
       "type": "object",
       "additionalProperties": false,
@@ -84,6 +84,7 @@
           "exports",
           "env_keys",
           "summary",
+          "details",
           "stale"
         ],
         "properties": {
@@ -108,6 +109,28 @@
           "exports": { "type": "array", "items": { "type": "string" } },
           "env_keys": { "type": "array", "items": { "type": "string" } },
           "summary": { "type": ["string", "null"] },
+          "details": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["role", "responsibilities"],
+            "properties": {
+              "role": { "type": "string", "minLength": 1 },
+              "responsibilities": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "side_effects": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "internal_flow": { "type": "string", "minLength": 1 },
+              "notes": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
           "stale": { "type": "boolean" }
         }
       }
@@ -127,11 +150,19 @@
           "lines",
           "hash",
           "signature",
+          "params",
+          "return_type",
+          "async",
+          "generator",
           "value",
           "docstring",
           "calls",
           "refs",
+          "throws",
+          "env_keys",
+          "branches",
           "summary",
+          "details",
           "stale"
         ],
         "properties": {
@@ -167,11 +198,72 @@
           },
           "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "signature": { "type": "string" },
+          "params": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "type", "default", "optional", "rest"],
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "type": { "type": ["string", "null"] },
+                "default": { "type": ["string", "null"] },
+                "optional": { "type": "boolean" },
+                "rest": { "type": "boolean" }
+              }
+            }
+          },
+          "return_type": { "type": ["string", "null"] },
+          "async": { "type": "boolean" },
+          "generator": { "type": "boolean" },
           "value": { "type": ["string", "number", "boolean", "null"] },
           "docstring": { "type": ["string", "null"] },
           "calls": { "type": "array", "items": { "type": "string" } },
           "refs": { "type": "array", "items": { "type": "string" } },
+          "throws": { "type": "array", "items": { "type": "string" } },
+          "env_keys": { "type": "array", "items": { "type": "string" } },
+          "branches": { "type": "integer", "minimum": 0 },
           "summary": { "type": ["string", "null"] },
+          "details": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+              "purpose": { "type": "string", "minLength": 1 },
+              "behavior": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "inputs": {
+                "type": "object",
+                "additionalProperties": { "type": "string", "minLength": 1 }
+              },
+              "outputs": { "type": "string", "minLength": 1 },
+              "side_effects": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "errors": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "edge_cases": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "fields": {
+                "type": "object",
+                "additionalProperties": { "type": "string", "minLength": 1 }
+              },
+              "state": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "invariants": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
           "stale": { "type": "boolean" }
         }
       }

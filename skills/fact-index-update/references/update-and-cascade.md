@@ -32,3 +32,19 @@ When upserting or adding facts in `patch`, `fact.data` must be non-empty and sat
 | **`config`** | `keys` (`string[]`, min 1) | `defaults`, `required`, `values` |
 | **`operations`** | `commands` (`object` \| `string[]`) | `files`, `values` |
 | **`constraint`** | `targets` (`string[]`), `values` (`object`, min 1) | `enforced_by` |
+
+---
+
+## 3. Auditing `existing_summary` & `existing_details` Before Updating or `mark_fresh`
+
+During `sync`, modified files and symbols keep their previous `summary` and `details` (`existing_summary` / `existing_details` in `todo`) with `stale: true` so you can audit them against the code diff and refreshed AST metadata (`params`, `throws`, `env_keys`, `branches`, `line_count`) rather than rewriting from scratch:
+
+1. **Compare `existing_details` against AST metadata in `todo`:**
+   * **Callables (`function`, `method`, `constructor`)**: Verify `inputs` covers every current AST `params[].name` (and defaults), `errors` is non-empty when AST `throws.length > 0`, `behavior` reflects any added/removed logic (and has `>= 2` items when `line_count >= 15` or `branches >= 2`), and `outputs` / `side_effects` match the updated implementation.
+   * **Types (`interface`, `type`, `enum`) & `class`**: Verify `purpose`, `fields`, `invariants`, and `state` reflect any added, renamed, or removed fields/members.
+   * **Constants, variables, properties, namespaces**: Verify `purpose` still reflects the exact literal, shape, or role (there is no primitive-value exemption).
+   * **`env_keys` coverage**: Ensure every key in AST `sym.env_keys` appears inside `symbol.details`.
+   * **Files**: Verify `role`, `responsibilities`, `side_effects`, and `internal_flow` match the file's current exports and control flow.
+2. **Decide `patch` action:**
+   * If `existing_summary` and every field of `existing_details` remain completely accurate and pass `detail_errors` (i.e. `detail_errors.length === 0`), you may clear staleness with `mark_fresh`.
+   * Otherwise, emit updated `file_summaries` / `file_details` and/or `symbol_summaries` / `symbol_details` via `patch` (do **not** use `mark_fresh` to mask stale or incomplete `details`).

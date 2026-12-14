@@ -237,6 +237,43 @@ function isProcessEnvObject(node) {
   return obj?.type === 'identifier' && obj.text === 'process' && prop?.text === 'env';
 }
 
+function collectEnvKeysFromNode(node, envKeys) {
+  if (node.type === 'member_expression') {
+    const obj = node.childForFieldName('object');
+    const prop = node.childForFieldName('property');
+    if (isProcessEnvObject(obj) && prop?.text) {
+      envKeys.add(prop.text);
+    }
+  } else if (node.type === 'subscript_expression') {
+    const obj = node.childForFieldName('object');
+    const idx = node.childForFieldName('index');
+    if (isProcessEnvObject(obj) && idx && (idx.type === 'string' || idx.type === 'template_string')) {
+      if (!idx.text.includes('${')) {
+        envKeys.add(stripQuotes(idx.text));
+      }
+    }
+  } else if (node.type === 'variable_declarator') {
+    const lhs = node.childForFieldName('name');
+    let rhs = node.childForFieldName('value');
+    if (rhs?.type === 'non_null_expression' || rhs?.type === 'as_expression') {
+      rhs = rhs.namedChildren[0];
+    }
+    if (lhs?.type === 'object_pattern' && isProcessEnvObject(rhs)) {
+      for (const prop of lhs.namedChildren) {
+        if (prop.type === 'shorthand_property_identifier_pattern') {
+          envKeys.add(prop.text);
+        } else if (prop.type === 'object_assignment_pattern') {
+          const leftKey = prop.childForFieldName('left')?.text;
+          if (leftKey) envKeys.add(leftKey);
+        } else if (prop.type === 'pair_pattern') {
+          const key = prop.childForFieldName('key')?.text;
+          if (key) envKeys.add(stripQuotes(key));
+        }
+      }
+    }
+  }
+}
+
 function collectImportsExportsAndEnv(rootNode) {
   const importsMap = new Map(); // source -> Set<specifier>
   const localImportBindings = new Map(); // localIdentifier -> { source, importedName }
@@ -398,40 +435,7 @@ function collectImportsExportsAndEnv(rootNode) {
     }
 
     // 5. Environment variable reads: `process.env.KEY`, `process.env['KEY']`, `const { KEY } = process.env`
-    if (node.type === 'member_expression') {
-      const obj = node.childForFieldName('object');
-      const prop = node.childForFieldName('property');
-      if (isProcessEnvObject(obj) && prop?.text) {
-        envKeys.add(prop.text);
-      }
-    } else if (node.type === 'subscript_expression') {
-      const obj = node.childForFieldName('object');
-      const idx = node.childForFieldName('index');
-      if (isProcessEnvObject(obj) && idx && (idx.type === 'string' || idx.type === 'template_string')) {
-        if (!idx.text.includes('${')) {
-          envKeys.add(stripQuotes(idx.text));
-        }
-      }
-    } else if (node.type === 'variable_declarator') {
-      const lhs = node.childForFieldName('name');
-      let rhs = node.childForFieldName('value');
-      if (rhs?.type === 'non_null_expression' || rhs?.type === 'as_expression') {
-        rhs = rhs.namedChildren[0];
-      }
-      if (lhs?.type === 'object_pattern' && isProcessEnvObject(rhs)) {
-        for (const prop of lhs.namedChildren) {
-          if (prop.type === 'shorthand_property_identifier_pattern') {
-            envKeys.add(prop.text);
-          } else if (prop.type === 'object_assignment_pattern') {
-            const leftKey = prop.childForFieldName('left')?.text;
-            if (leftKey) envKeys.add(leftKey);
-          } else if (prop.type === 'pair_pattern') {
-            const key = prop.childForFieldName('key')?.text;
-            if (key) envKeys.add(stripQuotes(key));
-          }
-        }
-      }
-    }
+    collectEnvKeysFromNode(node, envKeys);
 
     for (const child of node.namedChildren) {
       visit(child);
@@ -568,12 +572,281 @@ function collectRawCallsInBody(bodyNode) {
   return rawCalls;
 }
 
+const BRANCH_NODE_TYPES = new Set([
+  'if_statement',
+  'switch_case',
+  'conditional_expression',
+  'ternary_expression',
+  'catch_clause',
+]);
+
+function cleanTypeAnnotation(typeNode) {
+  if (!typeNode) return null;
+  const cleaned = cleanSignature(typeNode.text).replace(/^:\s*/, '').trim();
+  return cleaned || null;
+}
+
+function pushExtractedParam(out, seenNames, param) {
+  if (!param.name || seenNames.has(param.name)) return;
+  seenNames.add(param.name);
+  out.push({
+    name: param.name,
+    type: param.type ?? null,
+    default: param.default ?? null,
+    optional: Boolean(param.optional),
+    rest: Boolean(param.rest),
+  });
+}
+
+function extractParamsFromPattern(node, inherited, out, seenNames, fallbackIdx) {
+  if (!node || node.type === 'comment') return;
+
+  if (node.type === 'required_parameter' || node.type === 'optional_parameter') {
+    const pattern = node.childForFieldName('pattern');
+    const type = cleanTypeAnnotation(node.childForFieldName('type'));
+    const defaultNode = node.childForFieldName('value');
+    const defaultStr = defaultNode ? cleanSignature(defaultNode.text) : null;
+    const optional = node.type === 'optional_parameter' || defaultStr !== null;
+    const rest = pattern?.type === 'rest_pattern';
+    extractParamsFromPattern(
+      pattern,
+      { type, default: defaultStr, optional, rest },
+      out,
+      seenNames,
+      fallbackIdx
+    );
+    return;
+  }
+
+  if (node.type === 'assignment_pattern' || node.type === 'object_assignment_pattern') {
+    const left = node.childForFieldName('left');
+    const right = node.childForFieldName('right');
+    const defaultStr = right ? cleanSignature(right.text) : inherited.default;
+    extractParamsFromPattern(
+      left,
+      { ...inherited, default: defaultStr, optional: true },
+      out,
+      seenNames,
+      fallbackIdx
+    );
+    return;
+  }
+
+  if (node.type === 'rest_pattern') {
+    const inner = node.namedChildren.find((c) => c.type !== 'comment');
+    if (inner) {
+      extractParamsFromPattern(
+        inner,
+        { ...inherited, rest: true },
+        out,
+        seenNames,
+        fallbackIdx
+      );
+    } else {
+      pushExtractedParam(out, seenNames, {
+        name: `param_${fallbackIdx}`,
+        ...inherited,
+        rest: true,
+      });
+    }
+    return;
+  }
+
+  if (node.type === 'identifier' || node.type === 'shorthand_property_identifier_pattern') {
+    pushExtractedParam(out, seenNames, {
+      name: node.text,
+      ...inherited,
+    });
+    return;
+  }
+
+  if (node.type === 'object_pattern') {
+    const beforeCount = out.length;
+    for (const child of node.namedChildren) {
+      if (child.type === 'comment') continue;
+      if (child.type === 'pair_pattern') {
+        const keyNode = child.childForFieldName('key');
+        const valNode = child.childForFieldName('value');
+        const isSimpleKey =
+          keyNode &&
+          (keyNode.type === 'property_identifier' ||
+            keyNode.type === 'string' ||
+            keyNode.type === 'number');
+        const keyName = isSimpleKey ? stripQuotes(keyNode.text) : null;
+
+        let innerVal = valNode;
+        let pairDefault = null;
+        let pairOptional = inherited.optional;
+        if (valNode?.type === 'assignment_pattern') {
+          innerVal = valNode.childForFieldName('left');
+          const rightNode = valNode.childForFieldName('right');
+          if (rightNode) {
+            pairDefault = cleanSignature(rightNode.text);
+            pairOptional = true;
+          }
+        }
+
+        if (innerVal && (innerVal.type === 'object_pattern' || innerVal.type === 'array_pattern')) {
+          const beforePair = out.length;
+          extractParamsFromPattern(
+            innerVal,
+            { type: null, default: pairDefault, optional: pairOptional, rest: false },
+            out,
+            seenNames,
+            fallbackIdx
+          );
+          if (out.length === beforePair && keyName) {
+            pushExtractedParam(out, seenNames, {
+              name: keyName,
+              type: null,
+              default: pairDefault,
+              optional: pairOptional,
+              rest: false,
+            });
+          }
+        } else if (keyName) {
+          pushExtractedParam(out, seenNames, {
+            name: keyName,
+            type: null,
+            default: pairDefault,
+            optional: pairOptional,
+            rest: false,
+          });
+        } else if (valNode) {
+          extractParamsFromPattern(
+            valNode,
+            { type: null, default: null, optional: inherited.optional, rest: false },
+            out,
+            seenNames,
+            fallbackIdx
+          );
+        }
+      } else {
+        extractParamsFromPattern(
+          child,
+          { type: null, default: null, optional: inherited.optional, rest: false },
+          out,
+          seenNames,
+          fallbackIdx
+        );
+      }
+    }
+    if (out.length === beforeCount) {
+      pushExtractedParam(out, seenNames, {
+        name: `param_${fallbackIdx}`,
+        ...inherited,
+      });
+    }
+    return;
+  }
+
+  if (node.type === 'array_pattern') {
+    const beforeCount = out.length;
+    for (const child of node.namedChildren) {
+      if (child.type === 'comment') continue;
+      extractParamsFromPattern(
+        child,
+        { type: null, default: null, optional: inherited.optional, rest: false },
+        out,
+        seenNames,
+        fallbackIdx
+      );
+    }
+    if (out.length === beforeCount) {
+      pushExtractedParam(out, seenNames, {
+        name: `param_${fallbackIdx}`,
+        ...inherited,
+      });
+    }
+  }
+}
+
+function extractParamsFromFnNode(fnNode) {
+  if (!fnNode) return [];
+  const paramsNode = fnNode.childForFieldName?.('parameters');
+  const singleParam = fnNode.childForFieldName?.('parameter');
+  const rawParams = paramsNode
+    ? paramsNode.namedChildren.filter((c) => c.type !== 'comment')
+    : singleParam
+      ? [singleParam]
+      : [];
+  if (rawParams.length === 0) return [];
+
+  const out = [];
+  const seenNames = new Set();
+  rawParams.forEach((paramNode, idx) => {
+    extractParamsFromPattern(
+      paramNode,
+      { type: null, default: null, optional: false, rest: false },
+      out,
+      seenNames,
+      idx
+    );
+  });
+  return out;
+}
+
+function extractReturnType(fnNode) {
+  return cleanTypeAnnotation(fnNode?.childForFieldName?.('return_type'));
+}
+
+function isAsyncFnNode(fnNode) {
+  return Boolean(fnNode?.children?.some((c) => !c.isNamed && c.text === 'async'));
+}
+
+function isGeneratorFnNode(fnNode) {
+  if (!fnNode) return false;
+  return (
+    fnNode.type === 'generator_function_declaration' ||
+    fnNode.type === 'generator_function' ||
+    Boolean(fnNode.children?.some((c) => !c.isNamed && c.text === '*'))
+  );
+}
+
+function collectBodyMetrics(bodyNode) {
+  if (!bodyNode) {
+    return { throws: [], env_keys: [], branches: 0 };
+  }
+  const throwsSet = new Set();
+  const envKeysSet = new Set();
+  let branches = 0;
+
+  function walk(node, isRoot) {
+    if (!isRoot && isSeparateSymbolBoundary(node)) {
+      return;
+    }
+
+    if (node.type === 'throw_statement') {
+      const expr = node.namedChildren[0];
+      const cleaned = cleanSignature(expr?.text || 'throw').slice(0, 120);
+      if (cleaned) throwsSet.add(cleaned);
+    }
+
+    collectEnvKeysFromNode(node, envKeysSet);
+
+    if (BRANCH_NODE_TYPES.has(node.type)) {
+      branches += 1;
+    }
+
+    for (const child of node.namedChildren) {
+      walk(child, false);
+    }
+  }
+
+  walk(bodyNode, true);
+  return {
+    throws: uniqueSorted([...throwsSet]),
+    env_keys: uniqueSorted([...envKeysSet]),
+    branches,
+  };
+}
+
 /**
  * Extracts AST symbol & type references (constants, variables, functions passed as values,
  * TypeScript `type_identifier` annotations, `extends`/`implements` clauses, default parameter values)
  * while respecting local variable and generic type-parameter shadowing.
  */
-function collectRawRefsInSymbol(spanNode, bodyNode) {
+function collectRawRefsInSymbol(spanNode, bodyNode, fnNode = null) {
   const rawRefs = [];
 
   function collectTypeParams(node, set) {
@@ -597,25 +870,38 @@ function collectRawRefsInSymbol(spanNode, bodyNode) {
     return rawRefs;
   }
 
-  function extendLocalsForScope(scopeNode, parentLocals) {
+  function extendLocalsForScope(scopeNode, parentLocals, ownFnNodeHint = null) {
     const locals = new Set(parentLocals);
     collectTypeParams(scopeNode, locals);
 
     const unwrappedVal =
-      scopeNode.childForFieldName?.('value') || scopeNode.childForFieldName?.('right');
+      ownFnNodeHint && ownFnNodeHint.id !== scopeNode.id
+        ? ownFnNodeHint
+        : scopeNode.childForFieldName?.('value') ||
+          scopeNode.childForFieldName?.('right') ||
+          scopeNode.childForFieldName?.('declaration');
+    const ownFnNode =
+      unwrappedVal && FUNCTION_LIKE_NODES.has(unwrappedVal.type)
+        ? unwrappedVal
+        : FUNCTION_LIKE_NODES.has(scopeNode.type)
+          ? scopeNode
+          : null;
+    const ownFnId = ownFnNode?.id ?? null;
+
     if (
       scopeNode.type === 'variable_declarator' ||
       CLASS_FIELD_NODES.has(scopeNode.type) ||
       scopeNode.type === 'pair' ||
-      scopeNode.type === 'assignment_expression'
+      scopeNode.type === 'assignment_expression' ||
+      scopeNode.type === 'export_statement'
     ) {
       if (scopeNode.type === 'variable_declarator') {
         collectPatternBindings(scopeNode.childForFieldName('name'), locals);
       }
-      if (unwrappedVal && FUNCTION_LIKE_NODES.has(unwrappedVal.type)) {
-        collectTypeParams(unwrappedVal, locals);
-        collectPatternBindings(unwrappedVal.childForFieldName('parameters'), locals);
-        collectPatternBindings(unwrappedVal.childForFieldName('parameter'), locals);
+      if (ownFnNode) {
+        collectTypeParams(ownFnNode, locals);
+        collectPatternBindings(ownFnNode.childForFieldName('parameters'), locals);
+        collectPatternBindings(ownFnNode.childForFieldName('parameter'), locals);
       }
     } else {
       collectPatternBindings(scopeNode.childForFieldName('parameters'), locals);
@@ -623,14 +909,14 @@ function collectRawRefsInSymbol(spanNode, bodyNode) {
     }
 
     function scanBlockDecls(n, isRoot) {
-      if (!isRoot && isSeparateSymbolBoundary(n)) return;
+      if (!isRoot && n.id !== ownFnId && isSeparateSymbolBoundary(n)) return;
       if (n.type === 'variable_declarator') {
         collectPatternBindings(n.childForFieldName('name'), locals);
       } else if (n.type === 'catch_clause') {
         collectPatternBindings(n.childForFieldName('parameter'), locals);
       }
       for (const c of n.namedChildren) {
-        if (FUNCTION_LIKE_NODES.has(c.type) && !isSeparateSymbolBoundary(c)) continue;
+        if (FUNCTION_LIKE_NODES.has(c.type) && c.id !== ownFnId && !isSeparateSymbolBoundary(c)) continue;
         scanBlockDecls(c, false);
       }
     }
@@ -726,12 +1012,13 @@ function collectRawRefsInSymbol(spanNode, bodyNode) {
     }
   }
 
-  const rootLocals = extendLocalsForScope(spanNode, new Set());
+  const rootLocals = extendLocalsForScope(spanNode, new Set(), fnNode);
   // Capture self name for interfaces/type aliases so recursive types don't self-ref
   const ownName = spanNode.childForFieldName('name')?.text;
   if (ownName) rootLocals.add(ownName);
 
   const innerFnCandidate =
+    fnNode ||
     spanNode.childForFieldName?.('value') ||
     spanNode.childForFieldName?.('right') ||
     spanNode.childForFieldName?.('declaration');
@@ -770,6 +1057,7 @@ export async function parseCodeFile(posixRelPath, sourceText) {
     value = null,
     docNode,
     bodyNode,
+    fnNode = null,
     enclosingClass = null,
   }) {
     const qualifiedName = scopeChain.length > 0 ? `${scopeChain.join('.')}.${name}` : name;
@@ -782,6 +1070,14 @@ export async function parseCodeFile(posixRelPath, sourceText) {
       exportedNames.add(name);
     }
 
+    const isCallable =
+      Boolean(fnNode) || kind === 'function' || kind === 'method' || kind === 'constructor';
+    const isValueBearing = kind === 'constant' || kind === 'variable' || kind === 'property';
+    const bodyMetrics =
+      isCallable || isValueBearing
+        ? collectBodyMetrics(bodyNode)
+        : { throws: [], env_keys: [], branches: 0 };
+
     rawSymbols.push({
       id,
       file: `file:${posixRelPath}`,
@@ -792,10 +1088,17 @@ export async function parseCodeFile(posixRelPath, sourceText) {
       lines: [spanNode.startPosition.row + 1, spanNode.endPosition.row + 1],
       hash: hashSymbolSpan(spanNode.text),
       signature,
+      params: isCallable ? extractParamsFromFnNode(fnNode) : [],
+      return_type: isCallable ? extractReturnType(fnNode) : null,
+      async: isCallable ? isAsyncFnNode(fnNode) : false,
+      generator: isCallable ? isGeneratorFnNode(fnNode) : false,
       value,
       docstring: extractLeadingDocstring(docNode || spanNode),
       rawCalls: collectRawCallsInBody(bodyNode),
-      rawRefs: collectRawRefsInSymbol(spanNode, bodyNode),
+      rawRefs: collectRawRefsInSymbol(spanNode, bodyNode, fnNode),
+      throws: isCallable ? bodyMetrics.throws : [],
+      env_keys: bodyMetrics.env_keys,
+      branches: isCallable ? bodyMetrics.branches : 0,
       enclosingClass,
     });
   }
@@ -814,6 +1117,7 @@ export async function parseCodeFile(posixRelPath, sourceText) {
           signature: buildDeclarationSignature(member),
           docNode: member,
           bodyNode: member.childForFieldName('body'),
+          fnNode: member,
         });
         const mBody = member.childForFieldName('body');
         if (mBody) {
@@ -836,6 +1140,7 @@ export async function parseCodeFile(posixRelPath, sourceText) {
             signature: cleanSignature(`${propName}: ${buildDeclarationSignature(valNode)}`),
             docNode: member,
             bodyNode: valNode.childForFieldName('body') || valNode,
+            fnNode: valNode,
           });
           const fnBody = valNode.childForFieldName('body');
           if (fnBody) {
@@ -868,6 +1173,7 @@ export async function parseCodeFile(posixRelPath, sourceText) {
           signature: buildDeclarationSignature(member),
           docNode: member,
           bodyNode: member.childForFieldName('body'),
+          fnNode: member,
           enclosingClass: classQualName,
         });
         const methodBody = member.childForFieldName('body');
@@ -896,6 +1202,7 @@ export async function parseCodeFile(posixRelPath, sourceText) {
             signature: cleanSignature(`${name} = ${buildDeclarationSignature(valNode)}`),
             docNode: member,
             bodyNode: valNode.childForFieldName('body') || valNode,
+            fnNode: valNode,
             enclosingClass: classQualName,
           });
           const fnBody = valNode.childForFieldName('body');
@@ -938,6 +1245,7 @@ export async function parseCodeFile(posixRelPath, sourceText) {
             signature: buildDeclarationSignature(decl, 'export default'),
             docNode: node,
             bodyNode: decl.childForFieldName('body') || decl,
+            fnNode: decl,
           });
           const body = decl.childForFieldName('body');
           if (body) walkScope(body, [...scopeChain, 'default'], false);
@@ -1075,6 +1383,7 @@ export async function parseCodeFile(posixRelPath, sourceText) {
         signature: buildDeclarationSignature(node, isExported && parentExported ? 'export' : ''),
         docNode: node,
         bodyNode: node.childForFieldName('body'),
+        fnNode: node,
       });
       const body = node.childForFieldName('body');
       if (body) {
@@ -1144,6 +1453,7 @@ export async function parseCodeFile(posixRelPath, sourceText) {
             signature: cleanSignature(`${sigPrefix} ${rhsSig}`),
             docNode: node,
             bodyNode: valNode.childForFieldName('body') || valNode,
+            fnNode: valNode,
           });
           const fnBody = valNode.childForFieldName('body');
           if (fnBody) {
@@ -1207,7 +1517,7 @@ export async function parseCodeFile(posixRelPath, sourceText) {
       return;
     }
 
-    // 6. CommonJS direct function & object export assignments (`exports.handler = ...`, `module.exports = { ... }`)
+    // 6. CommonJS direct function, class, object, and constant/variable export assignments (`exports.handler = ...`, `module.exports = ...`)
     if (node.type === 'assignment_expression' && scopeChain.length === 0) {
       const left = node.childForFieldName('left');
       const right = node.childForFieldName('right');
@@ -1238,11 +1548,71 @@ export async function parseCodeFile(posixRelPath, sourceText) {
             signature: cleanSignature(`${left.text} = ${buildDeclarationSignature(right)}`),
             docNode: node.parent || node,
             bodyNode: right.childForFieldName('body') || right,
+            fnNode: right,
           });
+          const fnBody = right.childForFieldName('body');
+          if (fnBody) {
+            for (const child of fnBody.namedChildren) {
+              walkScope(child, [cjsName], false);
+            }
+          }
+          return;
+        }
+        if (cjsName && (right.type === 'class' || CLASS_DECL_NODES.has(right.type))) {
+          registerSymbol({
+            name: cjsName,
+            scopeChain: [],
+            kind: 'class',
+            exported: true,
+            spanNode: node,
+            signature: cleanSignature(`${left.text} = ${buildDeclarationSignature(right)}`),
+            docNode: node.parent || node,
+            bodyNode: null,
+          });
+          const classBody = right.childForFieldName('body');
+          if (classBody) {
+            walkClassBody(classBody, [cjsName], true);
+          }
           return;
         }
         if (cjsName === 'default' && right.type === 'object') {
           walkObjectLiteralMembers(right, [], true);
+          return;
+        }
+        if (cjsName && right.type === 'object') {
+          registerSymbol({
+            name: cjsName,
+            scopeChain: [],
+            kind: 'constant',
+            exported: true,
+            spanNode: node,
+            signature: cleanSignature(`${left.text} = { ... }`),
+            docNode: node.parent || node,
+            bodyNode: right,
+          });
+          walkObjectLiteralMembers(right, [cjsName], true);
+          return;
+        }
+        if (cjsName) {
+          const isDirectModuleExportIdent = cjsName === 'default' && right.type === 'identifier';
+          const isSameNameAlias = right.type === 'identifier' && right.text === cjsName;
+          if (!isDirectModuleExportIdent && !isSameNameAlias) {
+            const primVal = extractPrimitiveValue(right);
+            const kind =
+              primVal !== null || /^[A-Z][A-Z0-9_]*$/.test(cjsName) ? 'constant' : 'variable';
+            const preview = cleanSignature(right.text).slice(0, 80);
+            registerSymbol({
+              name: cjsName,
+              scopeChain: [],
+              kind,
+              exported: true,
+              spanNode: node,
+              signature: cleanSignature(`${left.text} = ${preview}`),
+              value: primVal,
+              docNode: node.parent || node,
+              bodyNode: right,
+            });
+          }
           return;
         }
       }

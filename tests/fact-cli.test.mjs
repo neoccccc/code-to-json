@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { readJsonFile, writeCanonicalIndex } from '../skills/code-to-json/scripts/lib/canonical.mjs';
-import { buildTodo, linkLoadedIndexes, queryIndex } from '../skills/code-to-json/scripts/lib/link-query.mjs';
+import { buildStatus, buildTodo, linkLoadedIndexes, queryIndex } from '../skills/code-to-json/scripts/lib/link-query.mjs';
 import { applyPatch, validateIndex } from '../skills/code-to-json/scripts/lib/patch-validate.mjs';
 import { scanRepository, syncRepository } from '../skills/code-to-json/scripts/lib/repo-scan.mjs';
 
@@ -182,7 +182,22 @@ test('patch and validate enforce non-empty concrete data and valid source bounds
   // 3. Accept valid concrete patch and pass strict validation
   const goodPatch = applyPatch(baseIndex, {
     file_summaries: { 'file:src/app.js': 'Application entrypoint module.' },
+    file_details: {
+      'file:src/app.js': {
+        role: 'Application entrypoint module.',
+        responsibilities: ['Exports the start() application entrypoint.'],
+      },
+    },
     symbol_summaries: { 'sym:src/app.js#start:function': 'Returns constant startup value 42.' },
+    symbol_details: {
+      'sym:src/app.js#start:function': {
+        purpose: 'Provides the application startup value.',
+        behavior: ['Returns numeric literal 42.'],
+        outputs: 'number (42)',
+        side_effects: [],
+        errors: [],
+      },
+    },
     facts: [
       {
         id: 'fact:overview:app-entry',
@@ -496,10 +511,40 @@ test('Tree-sitter AST refs + fact.data IDs cascade staleness across multi-hop co
       'file:src/limits.js': 'Computed byte limits.',
       'file:src/upload.js': 'Upload endpoint handler.',
     },
+    file_details: {
+      'file:src/config.js': {
+        role: 'Upload configuration constants.',
+        responsibilities: ['Defines BASE_MB upload size ceiling.'],
+      },
+      'file:src/limits.js': {
+        role: 'Derived upload byte limit module.',
+        responsibilities: ['Computes MAX_BYTES from BASE_MB.'],
+      },
+      'file:src/upload.js': {
+        role: 'Upload validation handler.',
+        responsibilities: ['Validates upload payload size against MAX_BYTES.'],
+      },
+    },
     symbol_summaries: {
       'sym:src/config.js#BASE_MB:constant': 'Base upload cap in MB.',
       'sym:src/limits.js#MAX_BYTES:constant': 'Derived byte limit.',
       'sym:src/upload.js#handleUpload:function': 'Rejects payloads above MAX_BYTES.',
+    },
+    symbol_details: {
+      'sym:src/config.js#BASE_MB:constant': {
+        purpose: 'Defines the base upload size limit in megabytes.',
+      },
+      'sym:src/limits.js#MAX_BYTES:constant': {
+        purpose: 'Derives the maximum upload size in bytes from BASE_MB.',
+      },
+      'sym:src/upload.js#handleUpload:function': {
+        purpose: 'Validates upload payload size against MAX_BYTES.',
+        behavior: ['Checks whether size exceeds MAX_BYTES and throws TooLarge or returns true.'],
+        inputs: { size: 'Payload size in bytes.' },
+        outputs: 'boolean (true when payload size is within MAX_BYTES)',
+        side_effects: [],
+        errors: ["Throws Error('TooLarge') when size > MAX_BYTES."],
+      },
     },
     facts: [
       {
@@ -913,26 +958,109 @@ export function StatusBadge(props: { state: OrderState }) {
 
   const lazyValidation = validateIndex(lazyPatch, { strict: true });
   assert.equal(lazyValidation.ok, false);
-  // Must flag missing file summaries, missing symbol summaries, uncovered env key DEFAULT_CURRENCY, and uncovered dirs (src/domain, src/ui)!
+  // Must flag missing file/symbol summaries, missing details, uncovered env key DEFAULT_CURRENCY, and uncovered dirs (src/domain, src/ui)!
   assert.ok(lazyValidation.errors.some((e) => e.includes('code/config file(s) are missing summary')));
   assert.ok(lazyValidation.errors.some((e) => e.includes('public/private symbol(s) are missing summary')));
+  assert.ok(
+    lazyValidation.errors.some((e) => e.includes('code/config file(s) are missing or have invalid details'))
+  );
+  assert.ok(lazyValidation.errors.some((e) => e.includes('symbol(s) are missing or have invalid details')));
   assert.ok(lazyValidation.errors.some((e) => e.includes('DEFAULT_CURRENCY')));
   assert.ok(lazyValidation.errors.some((e) => e.includes('src/domain')));
   assert.ok(lazyValidation.errors.some((e) => e.includes('src/ui')));
 
-  // 4. Populate complete summaries + env config + directory facts -> passes `validate --strict`!
+  // 4. Populate complete summaries + details + env config + directory facts -> passes `validate --strict`!
   const fileSummaries = {};
+  const fileDetails = {};
   for (const f of lazyPatch.files) {
     fileSummaries[f.id] = `Summary for ${f.path}.`;
+    fileDetails[f.id] = {
+      role: `Module ${f.path}.`,
+      responsibilities: [`Implements ${f.path}.`],
+    };
   }
   const symbolSummaries = {};
   for (const s of lazyPatch.symbols) {
     symbolSummaries[s.id] = `Summary for ${s.qualified_name}.`;
   }
+  const symbolDetails = {
+    'sym:src/domain/types.ts#OrderPayload:interface': {
+      purpose: 'Represents an incoming order request payload.',
+      fields: { orderId: 'Unique order identifier.', amount: 'Numeric order amount.' },
+    },
+    'sym:src/domain/types.ts#CurrencyCode:type': {
+      purpose: 'Supported currency codes for orders.',
+      invariants: ["Must be 'USD' or 'CAD'."],
+    },
+    'sym:src/domain/types.ts#OrderState:enum': {
+      purpose: 'Lifecycle states of an order.',
+      fields: { Created: 'Order created state.', Paid: 'Order paid state.' },
+    },
+    'sym:src/handlers/order.ts#internalHelpers:constant': {
+      purpose: 'Container for internal amount clamping and currency formatting helpers.',
+    },
+    'sym:src/handlers/order.ts#internalHelpers.clampAmount:method': {
+      behavior: ['Clamps negative numeric amounts to 0, otherwise returns val.'],
+      inputs: { val: 'Raw numeric order amount.' },
+      outputs: 'Non-negative clamped number.',
+      side_effects: [],
+      errors: [],
+    },
+    'sym:src/handlers/order.ts#internalHelpers.formatCurrency:method': {
+      behavior: ['Normalizes CurrencyCode to lowercase string.'],
+      inputs: { code: 'CurrencyCode enum/union string.' },
+      outputs: 'Lowercase currency code string.',
+      side_effects: [],
+      errors: [],
+    },
+    'sym:src/handlers/order.ts#BaseHandler:class': {
+      purpose: 'Abstract base order handler declaring retry limit and validate contract.',
+      state: ['maxRetries: readonly retry cap initialized to 3.'],
+    },
+    'sym:src/handlers/order.ts#BaseHandler.maxRetries:property': {
+      purpose: 'Readonly maximum retry count (3) for BaseHandler.',
+    },
+    'sym:src/handlers/order.ts#BaseHandler.validate:method': {
+      behavior: ['Abstract validation contract implemented by subclasses.'],
+      inputs: { input: 'OrderPayload to validate.' },
+      outputs: 'Boolean indicating whether the payload is valid.',
+      side_effects: [],
+      errors: [],
+    },
+    'sym:src/handlers/order.ts#OrderHandler:class': {
+      purpose: 'Concrete order handler validating payloads and resolving currency.',
+      state: ['Inherits readonly maxRetries from BaseHandler.'],
+    },
+    'sym:src/handlers/order.ts#OrderHandler.validate:method': {
+      behavior: ['Clamps input.amount via internalHelpers.clampAmount and returns whether it exceeds 0.'],
+      inputs: { input: 'OrderPayload to validate.' },
+      outputs: 'Boolean true when clamped amount > 0.',
+      side_effects: [],
+      errors: [],
+    },
+    'sym:src/handlers/order.ts#OrderHandler.handle:method': {
+      behavior: [
+        'Reads DEFAULT_CURRENCY fallback, validates payload, and formats the resolved currency code.',
+      ],
+      inputs: { payload: 'OrderPayload to process.' },
+      outputs: 'Promise<string> normalized currency code.',
+      side_effects: ['Reads process.env.DEFAULT_CURRENCY.'],
+      errors: ["Throws Error('Invalid') when this.validate(payload) returns false."],
+    },
+    'sym:src/ui/Badge.tsx#StatusBadge:function': {
+      behavior: ['Selects Paid or Open label from props.state and renders a span element.'],
+      inputs: { props: 'Component props holding OrderState.' },
+      outputs: 'JSX span element showing the order status label.',
+      side_effects: [],
+      errors: [],
+    },
+  };
 
   const completePatch = applyPatch(lazyPatch, {
     file_summaries: fileSummaries,
+    file_details: fileDetails,
     symbol_summaries: symbolSummaries,
+    symbol_details: symbolDetails,
     facts: [
       {
         id: 'fact:config:default-currency',
@@ -961,4 +1089,826 @@ export function StatusBadge(props: { state: OrderState }) {
   const strictPass = validateIndex(completePatch, { strict: true });
   assert.equal(strictPass.ok, true, JSON.stringify(strictPass.errors));
   assert.equal(buildTodo(completePatch).progress.complete, true);
+});
+
+test('symbols with docstrings still require symbol_summaries in todo, status, and strict validation', async (t) => {
+  const tmp = makeTempDir('docstring-requires-summary');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/calc.js': `/**
+ * Outdated comment: adds two numbers.
+ */
+export function compute(a, b) {
+  return a * b;
+}
+`,
+  });
+
+  const scanned = await scanRepository(tmp, { repoId: 'acme/doc-test' });
+  const sym = scanned.symbols.find((s) => s.id === 'sym:src/calc.js#compute:function');
+  assert.ok(sym);
+  assert.equal(sym.docstring, 'Outdated comment: adds two numbers.');
+  assert.equal(sym.summary, null);
+
+  // Status and todo must treat the symbol as needing both a summary and details despite its docstring
+  const statusBefore = buildStatus(scanned);
+  assert.equal(statusBefore.symbols.documented, 0);
+  assert.equal(statusBefore.symbols.undocumented_required, 1);
+  assert.equal(statusBefore.symbols.detailed, 0);
+  assert.equal(statusBefore.symbols.undetailed_required, 1);
+
+  const todoBefore = buildTodo(scanned);
+  assert.equal(todoBefore.progress.undocumented_symbols_remaining, 1);
+  assert.equal(todoBefore.progress.undetailed_symbols_remaining, 1);
+  assert.deepEqual(
+    todoBefore.symbols_to_summarize.map((s) => s.id),
+    ['sym:src/calc.js#compute:function']
+  );
+
+  // Patching only file summary/details and fact without symbol_summaries/symbol_details must fail strict validation
+  const withoutSymSummary = applyPatch(scanned, {
+    file_summaries: { 'file:src/calc.js': 'Calculation helper.' },
+    file_details: {
+      'file:src/calc.js': {
+        role: 'Arithmetic helper module.',
+        responsibilities: ['Exports compute() multiplication helper.'],
+      },
+    },
+    facts: [
+      {
+        id: 'fact:overview:calc-entry',
+        category: 'overview',
+        statement: 'Calculation exposes compute().',
+        data: { entrypoints: ['sym:src/calc.js#compute:function'] },
+        sources: [{ file: 'file:src/calc.js', symbol: 'sym:src/calc.js#compute:function', lines: [4, 6] }],
+      },
+    ],
+  }).index;
+
+  const strictMissing = validateIndex(withoutSymSummary, { strict: true });
+  assert.equal(strictMissing.ok, false);
+  assert.ok(strictMissing.errors.some((e) => e.includes('sym:src/calc.js#compute:function')));
+  assert.ok(strictMissing.errors.some((e) => e.includes('missing summary')));
+  assert.ok(strictMissing.errors.some((e) => e.includes('missing or have invalid details')));
+
+  // Adding both symbol_summaries and symbol_details resolves the gap and passes strict validation
+  const withSymSummary = applyPatch(withoutSymSummary, {
+    symbol_summaries: {
+      'sym:src/calc.js#compute:function': 'Multiplies a and b (ignoring outdated docstring).',
+    },
+    symbol_details: {
+      'sym:src/calc.js#compute:function': {
+        purpose: 'Multiplies two numeric inputs.',
+        behavior: ['Returns the product a * b.'],
+        inputs: { a: 'First multiplicand.', b: 'Second multiplicand.' },
+        outputs: 'Numeric product a * b.',
+        side_effects: [],
+        errors: [],
+      },
+    },
+  }).index;
+
+  const statusAfter = buildStatus(withSymSummary);
+  assert.equal(statusAfter.symbols.documented, 1);
+  assert.equal(statusAfter.symbols.undocumented_required, 0);
+  assert.equal(statusAfter.symbols.detailed, 1);
+  assert.equal(statusAfter.symbols.undetailed_required, 0);
+
+  const strictPass = validateIndex(withSymSummary, { strict: true });
+  assert.equal(strictPass.ok, true, JSON.stringify(strictPass.errors));
+  assert.equal(buildTodo(withSymSummary).progress.complete, true);
+});
+
+test('AST metadata extraction captures params, return_type, async, generator, throws, env_keys, branches, and isolates nested symbols', async (t) => {
+  const tmp = makeTempDir('ast-metadata');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/meta.ts': `export async function processJob(
+  id: string,
+  retries: number = 3,
+  tag?: string,
+  ...flags: boolean[]
+): Promise<string> {
+  function innerCheck(val: number) {
+    if (val < 0) {
+      throw new RangeError('Negative value');
+    }
+    return process.env.INNER_KEY || 'ok';
+  }
+  const mode = flags.length > 0 ? 'strict' : 'fast';
+  if (!id) {
+    throw new Error('Missing id');
+  }
+  const base = process.env.OUTER_KEY || 'default';
+  return \`\${base}:\${mode}:\${retries}:\${tag ?? ''}:\${innerCheck(retries)}\`;
+}
+
+export function* genItems(x: number) {
+  yield x;
+}
+`,
+    'src/patterns.js': `export const inc = x => x + 1;
+
+export function configure({ limit = 15, dir = null } = {}) {
+  return { limit, dir };
+}
+`,
+  });
+
+  const index = await scanRepository(tmp, { repoId: 'acme/ast-meta' });
+  const symMap = new Map(index.symbols.map((s) => [s.id, s]));
+
+  // Outer async function metadata & isolation from nested helper
+  const outer = symMap.get('sym:src/meta.ts#processJob:function');
+  assert.ok(outer);
+  assert.equal(outer.async, true);
+  assert.equal(outer.generator, false);
+  assert.equal(outer.return_type, 'Promise<string>');
+  assert.deepEqual(outer.params, [
+    { name: 'id', type: 'string', default: null, optional: false, rest: false },
+    { name: 'retries', type: 'number', default: '3', optional: true, rest: false },
+    { name: 'tag', type: 'string', default: null, optional: true, rest: false },
+    { name: 'flags', type: 'boolean[]', default: null, optional: false, rest: true },
+  ]);
+  assert.deepEqual(outer.throws, ["new Error('Missing id')"]);
+  assert.deepEqual(outer.env_keys, ['OUTER_KEY']);
+  assert.equal(outer.branches, 2);
+
+  // Inner nested helper has its own isolated throws, env_keys, and branches
+  const inner = symMap.get('sym:src/meta.ts#processJob.innerCheck:function');
+  assert.ok(inner);
+  assert.deepEqual(inner.throws, ["new RangeError('Negative value')"]);
+  assert.deepEqual(inner.env_keys, ['INNER_KEY']);
+  assert.equal(inner.branches, 1);
+
+  // Generator function
+  const gen = symMap.get('sym:src/meta.ts#genItems:function');
+  assert.ok(gen);
+  assert.equal(gen.generator, true);
+  assert.equal(gen.async, false);
+
+  // Unparenthesized arrow function
+  const inc = symMap.get('sym:src/patterns.js#inc:function');
+  assert.ok(inc);
+  assert.deepEqual(inc.params, [
+    { name: 'x', type: null, default: null, optional: false, rest: false },
+  ]);
+
+  // Destructured object params with defaults
+  const configure = symMap.get('sym:src/patterns.js#configure:function');
+  assert.ok(configure);
+  assert.deepEqual(configure.params, [
+    { name: 'limit', type: null, default: '15', optional: true, rest: false },
+    { name: 'dir', type: null, default: 'null', optional: true, rest: false },
+  ]);
+});
+
+test('dual summary + details validation gates enforce AST-backed rules on files, functions, and primitive constants', async (t) => {
+  const tmp = makeTempDir('dual-gates');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/worker.js': `export const MAX_RETRIES = 3;
+
+export function executeTask(taskId, attempt = 0) {
+  const mode = attempt > 0 ? 'retry' : 'fresh';
+  if (!taskId) {
+    throw new Error('Missing taskId');
+  }
+  const endpoint = process.env.TASK_ENDPOINT || 'local';
+  return \`\${endpoint}:\${mode}:\${taskId}\`;
+}
+`,
+  });
+
+  const scanned = await scanRepository(tmp, { repoId: 'acme/gates' });
+
+  // 1. Unknown key in file_details
+  const badFileKey = applyPatch(scanned, {
+    file_details: {
+      'file:src/worker.js': {
+        role: 'Worker module.',
+        responsibilities: ['Runs tasks.'],
+        bogus_key: 'not allowed',
+      },
+    },
+  });
+  assert.equal(badFileKey.ok, false);
+  assert.ok(badFileKey.errors.some((e) => e.includes("unknown file detail key 'bogus_key'")));
+
+  // 2. Unknown key in symbol_details
+  const badSymKey = applyPatch(scanned, {
+    symbol_details: {
+      'sym:src/worker.js#MAX_RETRIES:constant': {
+        purpose: 'Retry cap.',
+        unexpected: true,
+      },
+    },
+  });
+  assert.equal(badSymKey.ok, false);
+  assert.ok(badSymKey.errors.some((e) => e.includes("unknown symbol detail key 'unexpected'")));
+
+  // 3. Missing AST param in details.inputs
+  const missingParam = applyPatch(scanned, {
+    symbol_details: {
+      'sym:src/worker.js#executeTask:function': {
+        behavior: ['Selects mode and validates taskId.', 'Reads TASK_ENDPOINT and formats result.'],
+        inputs: { taskId: 'Task identifier.' },
+        outputs: 'Formatted execution string.',
+        side_effects: ['Reads process.env.TASK_ENDPOINT.'],
+        errors: ["Throws Error('Missing taskId') if taskId is falsy."],
+      },
+    },
+  });
+  assert.equal(missingParam.ok, false);
+  assert.ok(missingParam.errors.some((e) => e.includes("details.inputs is missing param 'attempt'")));
+
+  // 4. Empty errors: [] when AST throws is non-empty
+  const emptyErrors = applyPatch(scanned, {
+    symbol_details: {
+      'sym:src/worker.js#executeTask:function': {
+        behavior: ['Selects mode and validates taskId.', 'Reads TASK_ENDPOINT and formats result.'],
+        inputs: { taskId: 'Task identifier.', attempt: 'Retry attempt count.' },
+        outputs: 'Formatted execution string.',
+        side_effects: ['Reads process.env.TASK_ENDPOINT.'],
+        errors: [],
+      },
+    },
+  });
+  assert.equal(emptyErrors.ok, false);
+  assert.ok(emptyErrors.errors.some((e) => e.includes('details.errors must be non-empty when symbol throws')));
+
+  // 5. Missing env_key mention in details when AST env_keys is non-empty
+  const missingEnvMention = applyPatch(scanned, {
+    symbol_details: {
+      'sym:src/worker.js#executeTask:function': {
+        behavior: ['Selects mode and validates taskId.', 'Formats execution string.'],
+        inputs: { taskId: 'Task identifier.', attempt: 'Retry attempt count.' },
+        outputs: 'Formatted execution string.',
+        side_effects: ['Reads process environment configuration.'],
+        errors: ["Throws Error('Missing taskId') if taskId is falsy."],
+      },
+    },
+  });
+  assert.equal(missingEnvMention.ok, false);
+  assert.ok(missingEnvMention.errors.some((e) => e.includes("details must document env key 'TASK_ENDPOINT'")));
+
+  // 6. Only 1 behavior item on a function with branches >= 2
+  const tooFewBehavior = applyPatch(scanned, {
+    symbol_details: {
+      'sym:src/worker.js#executeTask:function': {
+        behavior: ['Validates taskId, reads TASK_ENDPOINT, and formats result.'],
+        inputs: { taskId: 'Task identifier.', attempt: 'Retry attempt count.' },
+        outputs: 'Formatted execution string.',
+        side_effects: ['Reads process.env.TASK_ENDPOINT.'],
+        errors: ["Throws Error('Missing taskId') if taskId is falsy."],
+      },
+    },
+  });
+  assert.equal(tooFewBehavior.ok, false);
+  assert.ok(tooFewBehavior.errors.some((e) => e.includes('details.behavior must have at least 2 items')));
+
+  // 7. Missing purpose on primitive constant
+  const missingConstPurpose = applyPatch(scanned, {
+    symbol_details: {
+      'sym:src/worker.js#MAX_RETRIES:constant': {
+        state: [],
+      },
+    },
+  });
+  assert.equal(missingConstPurpose.ok, false);
+  assert.ok(
+    missingConstPurpose.errors.some((e) => e.includes('details.purpose must be a non-empty string for constant'))
+  );
+
+  const validFacts = [
+    {
+      id: 'fact:config:task-endpoint',
+      category: 'config',
+      statement: 'TASK_ENDPOINT configures task target (defaults to local).',
+      data: { keys: ['TASK_ENDPOINT'], defaults: { TASK_ENDPOINT: 'local' } },
+      sources: [{ file: 'file:src/worker.js', symbol: 'sym:src/worker.js#executeTask:function', lines: [3, 10] }],
+    },
+    {
+      id: 'fact:constraint:max-retries',
+      category: 'constraint',
+      statement: 'MAX_RETRIES caps retries at 3.',
+      data: { targets: ['sym:src/worker.js#MAX_RETRIES:constant'], values: { MAX_RETRIES: 3 } },
+      sources: [{ file: 'file:src/worker.js', symbol: 'sym:src/worker.js#MAX_RETRIES:constant', lines: [1, 1] }],
+    },
+  ];
+  const validFileSummaries = { 'file:src/worker.js': 'Task worker module.' };
+  const validSymbolSummaries = {
+    'sym:src/worker.js#MAX_RETRIES:constant': 'Maximum task retry limit (3).',
+    'sym:src/worker.js#executeTask:function': 'Executes a task with retry mode and endpoint.',
+  };
+  const validFileDetails = {
+    'file:src/worker.js': {
+      role: 'Task execution worker module.',
+      responsibilities: ['Defines MAX_RETRIES and executeTask().'],
+      side_effects: ['Reads process.env.TASK_ENDPOINT.'],
+    },
+  };
+  const validSymbolDetails = {
+    'sym:src/worker.js#MAX_RETRIES:constant': {
+      purpose: 'Defines the maximum retry count (3) for task execution.',
+    },
+    'sym:src/worker.js#executeTask:function': {
+      behavior: [
+        'Determines retry vs fresh mode from attempt and throws if taskId is missing.',
+        'Reads process.env.TASK_ENDPOINT and returns the formatted execution string.',
+      ],
+      inputs: { taskId: 'Unique task identifier.', attempt: 'Zero-based retry attempt number.' },
+      outputs: 'Colon-delimited execution descriptor string.',
+      side_effects: ['Reads process.env.TASK_ENDPOINT.'],
+      errors: ["Throws Error('Missing taskId') when taskId is falsy."],
+    },
+  };
+
+  // 8. Summaries without details fails strict validation (including on MAX_RETRIES)
+  const summariesOnly = applyPatch(scanned, {
+    file_summaries: validFileSummaries,
+    symbol_summaries: validSymbolSummaries,
+    facts: validFacts,
+  }).index;
+  const strictSummariesOnly = validateIndex(summariesOnly, { strict: true });
+  assert.equal(strictSummariesOnly.ok, false);
+  assert.ok(
+    strictSummariesOnly.errors.some((e) => e.includes('sym:src/worker.js#MAX_RETRIES:constant'))
+  );
+  assert.ok(strictSummariesOnly.errors.some((e) => e.includes('missing or have invalid details')));
+
+  // 9. Details without summaries fails strict validation (including on MAX_RETRIES)
+  const detailsOnly = applyPatch(scanned, {
+    file_details: validFileDetails,
+    symbol_details: validSymbolDetails,
+    facts: validFacts,
+  }).index;
+  const strictDetailsOnly = validateIndex(detailsOnly, { strict: true });
+  assert.equal(strictDetailsOnly.ok, false);
+  assert.ok(
+    strictDetailsOnly.errors.some((e) => e.includes('sym:src/worker.js#MAX_RETRIES:constant'))
+  );
+  assert.ok(strictDetailsOnly.errors.some((e) => e.includes('missing summary')));
+
+  // 10. Both summaries and valid details pass strict validation, todo, and status
+  const bothPresent = applyPatch(scanned, {
+    file_summaries: validFileSummaries,
+    symbol_summaries: validSymbolSummaries,
+    file_details: validFileDetails,
+    symbol_details: validSymbolDetails,
+    facts: validFacts,
+  }).index;
+  const strictBoth = validateIndex(bothPresent, { strict: true });
+  assert.equal(strictBoth.ok, true, JSON.stringify(strictBoth.errors));
+  assert.equal(buildTodo(bothPresent).progress.complete, true);
+
+  const status = buildStatus(bothPresent);
+  assert.equal(status.files.summarized, 1);
+  assert.equal(status.files.detailed, 1);
+  assert.equal(status.files.unsummarized_required, 0);
+  assert.equal(status.files.undetailed_required, 0);
+  assert.equal(status.symbols.documented, 2);
+  assert.equal(status.symbols.detailed, 2);
+  assert.equal(status.symbols.undocumented_required, 0);
+  assert.equal(status.symbols.undetailed_required, 0);
+});
+
+test('incremental sync preserves and migrates IDs in details, and todo exposes stale context + max-lines budget', async (t) => {
+  const tmp = makeTempDir('sync-details-budget');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/alpha.js': `export function keepAlpha(x) {
+  return x + 1;
+}
+`,
+    'src/beta.js': `export function modFn(flag, code) {
+  if (flag) {
+    throw new Error('BadFlag');
+  }
+  return process.env.BETA_KEY || code;
+}
+
+export function shiftedFn(y) {
+  return y * 2;
+}
+`,
+    'src/old-util.js': `export function helperFn(v) {
+  return String(v);
+}
+`,
+  });
+
+  const initial = await scanRepository(tmp, { repoId: 'acme/sync-details' });
+  const enriched = applyPatch(initial, {
+    file_summaries: {
+      'file:src/alpha.js': 'Alpha module.',
+      'file:src/beta.js': 'Beta module.',
+      'file:src/old-util.js': 'Old util module.',
+    },
+    file_details: {
+      'file:src/alpha.js': {
+        role: 'Alpha entrypoint.',
+        responsibilities: ['Exports keepAlpha.'],
+        notes: ['file:src/old-util.js', 'sym:src/old-util.js#helperFn:function'],
+      },
+      'file:src/beta.js': {
+        role: 'Beta processor.',
+        responsibilities: ['Validates flags and scales values.'],
+      },
+      'file:src/old-util.js': {
+        role: 'String helper module.',
+        responsibilities: ['Exports helperFn.'],
+      },
+    },
+    symbol_summaries: {
+      'sym:src/alpha.js#keepAlpha:function': 'Adds 1 to x.',
+      'sym:src/beta.js#modFn:function': 'Throws on flag or returns BETA_KEY.',
+      'sym:src/beta.js#shiftedFn:function': 'Doubles y.',
+      'sym:src/old-util.js#helperFn:function': 'Converts v to string.',
+    },
+    symbol_details: {
+      'sym:src/alpha.js#keepAlpha:function': {
+        behavior: ['Increments x by 1.'],
+        inputs: { x: 'Numeric value.' },
+        outputs: 'Incremented number.',
+        side_effects: [],
+        errors: [],
+        edge_cases: ['sym:src/old-util.js#helperFn:function'],
+      },
+      'sym:src/beta.js#modFn:function': {
+        behavior: ['Throws BadFlag when flag is truthy, else reads BETA_KEY.'],
+        inputs: { flag: 'Validation boolean.', code: 'Fallback code.' },
+        outputs: 'Fallback string or BETA_KEY.',
+        side_effects: ['Reads process.env.BETA_KEY.'],
+        errors: ["Throws Error('BadFlag') when flag is truthy."],
+      },
+      'sym:src/beta.js#shiftedFn:function': {
+        behavior: ['Multiplies y by 2.'],
+        inputs: { y: 'Numeric input.' },
+        outputs: 'Doubled number.',
+        side_effects: [],
+        errors: [],
+      },
+      'sym:src/old-util.js#helperFn:function': {
+        behavior: ['Converts input v via String(v).'],
+        inputs: { v: 'Any value.' },
+        outputs: 'String representation of v.',
+        side_effects: [],
+        errors: [],
+      },
+    },
+    facts: [
+      {
+        id: 'fact:config:beta-key',
+        category: 'config',
+        statement: 'BETA_KEY sets beta fallback.',
+        data: { keys: ['BETA_KEY'] },
+        sources: [{ file: 'file:src/beta.js', symbol: 'sym:src/beta.js#modFn:function', lines: [1, 6] }],
+      },
+    ],
+  }).index;
+
+  // Rename src/old-util.js -> src/lib/new-util.js (unchanged content), shift shiftedFn down, and modify modFn
+  fs.rmSync(path.join(tmp, 'src/old-util.js'));
+  writeFiles(tmp, {
+    'src/beta.js': `// Header line 1
+// Header line 2
+export function modFn(flag, code) {
+  if (flag) {
+    throw new Error('BadFlagV2');
+  }
+  return process.env.BETA_KEY || code;
+}
+
+export function shiftedFn(y) {
+  return y * 2;
+}
+`,
+    'src/lib/new-util.js': `export function helperFn(v) {
+  return String(v);
+}
+`,
+  });
+
+  const { index: synced } = await syncRepository(tmp, enriched);
+
+  const fileById = new Map(synced.files.map((f) => [f.id, f]));
+  const symById = new Map(synced.symbols.map((s) => [s.id, s]));
+
+  // 1. Unchanged file/symbol kept summary & details, and migrated renamed IDs inside details!
+  const alphaFile = fileById.get('file:src/alpha.js');
+  assert.equal(alphaFile.stale, false);
+  assert.deepEqual(alphaFile.details.notes, [
+    'file:src/lib/new-util.js',
+    'sym:src/lib/new-util.js#helperFn:function',
+  ]);
+  const alphaSym = symById.get('sym:src/alpha.js#keepAlpha:function');
+  assert.equal(alphaSym.stale, false);
+  assert.deepEqual(alphaSym.details.edge_cases, ['sym:src/lib/new-util.js#helperFn:function']);
+
+  // 2. Shifted unchanged symbol preserved summary & details with stale: false
+  const shiftedSym = symById.get('sym:src/beta.js#shiftedFn:function');
+  assert.equal(shiftedSym.stale, false);
+  assert.equal(shiftedSym.summary, 'Doubles y.');
+  assert.deepEqual(shiftedSym.details.behavior, ['Multiplies y by 2.']);
+
+  // 3. Renamed file and symbol preserved both summary & details with stale: false
+  const newUtilFile = fileById.get('file:src/lib/new-util.js');
+  assert.ok(newUtilFile);
+  assert.equal(newUtilFile.stale, false);
+  assert.equal(newUtilFile.summary, 'Old util module.');
+  assert.equal(newUtilFile.details.role, 'String helper module.');
+  const newUtilSym = symById.get('sym:src/lib/new-util.js#helperFn:function');
+  assert.ok(newUtilSym);
+  assert.equal(newUtilSym.stale, false);
+  assert.equal(newUtilSym.summary, 'Converts v to string.');
+  assert.deepEqual(newUtilSym.details.behavior, ['Converts input v via String(v).']);
+
+  // 4. Stale todo entries expose existing_summary, existing_details, and AST metadata fields
+  const todo = buildTodo(synced);
+  const betaFileTodo = Object.values(todo.files_by_directory)
+    .flat()
+    .find((f) => f.id === 'file:src/beta.js');
+  assert.ok(betaFileTodo);
+  assert.equal(betaFileTodo.stale, true);
+  assert.equal(betaFileTodo.existing_summary, 'Beta module.');
+  assert.equal(betaFileTodo.existing_details.role, 'Beta processor.');
+
+  const modTodoSym = betaFileTodo.symbols_needing_summary.find(
+    (s) => s.id === 'sym:src/beta.js#modFn:function'
+  );
+  assert.ok(modTodoSym);
+  assert.equal(modTodoSym.stale, true);
+  assert.equal(modTodoSym.existing_summary, 'Throws on flag or returns BETA_KEY.');
+  assert.deepEqual(modTodoSym.existing_details.errors, [
+    "Throws Error('BadFlag') when flag is truthy.",
+  ]);
+  assert.deepEqual(
+    modTodoSym.params.map((p) => p.name),
+    ['flag', 'code']
+  );
+  assert.deepEqual(modTodoSym.throws, ["new Error('BadFlagV2')"]);
+  assert.deepEqual(modTodoSym.env_keys, ['BETA_KEY']);
+  assert.equal(modTodoSym.branches, 1);
+  assert.equal(modTodoSym.line_count, 6);
+
+  // 5. Line-budgeted todo (--max-lines 10): caps multi-file batches & never deadlocks when 1 file > maxLines
+  const budgetDir = makeTempDir('todo-budget');
+  t.after(() => fs.rmSync(budgetDir, { recursive: true, force: true }));
+  writeFiles(budgetDir, {
+    'src/f1.js': 'export const A = 1;\nexport const B = 2;\nexport const C = 3;\nexport const D = 4;\n',
+    'src/f2.js': 'export const E = 1;\nexport const F = 2;\nexport const G = 3;\nexport const H = 4;\nexport const I = 5;\n',
+    'src/f3.js': 'export const J = 1;\nexport const K = 2;\nexport const L = 3;\nexport const M = 4;\nexport const N = 5;\n',
+  });
+  const multiScan = await scanRepository(budgetDir, { repoId: 'acme/budget' });
+  const multiTodo = buildTodo(multiScan, { limit: 15, maxLines: 10 });
+  assert.equal(multiTodo.progress.total_files_in_queue, 3);
+  assert.equal(multiTodo.progress.files_in_current_batch, 2);
+  assert.equal(multiTodo.progress.lines_in_current_batch, 9);
+
+  const multiIdxPath = path.join(budgetDir, 'fact_index.json');
+  writeCanonicalIndex(multiIdxPath, multiScan);
+  const cliBudgetOut = JSON.parse(
+    execFileSync('node', [BOOTSTRAP_CLI_PATH, 'todo', '--index', multiIdxPath, '--max-lines', '10'], {
+      encoding: 'utf8',
+    })
+  );
+  assert.equal(cliBudgetOut.progress.files_in_current_batch, 2);
+  assert.equal(cliBudgetOut.progress.lines_in_current_batch, 9);
+
+  // Single file exceeding maxLines still returns 1 file (no deadlock)
+  const bigDir = makeTempDir('todo-big');
+  t.after(() => fs.rmSync(bigDir, { recursive: true, force: true }));
+  writeFiles(bigDir, {
+    'src/big.js': Array.from({ length: 16 }, (_, i) => `export const V${i} = ${i};`).join('\n') + '\n',
+    'src/small.js': 'export const S = 1;\n',
+  });
+  const bigScan = await scanRepository(bigDir, { repoId: 'acme/big' });
+  const bigTodo = buildTodo(bigScan, { limit: 15, maxLines: 10 });
+  assert.equal(bigTodo.progress.files_in_current_batch, 1);
+  assert.equal(bigTodo.progress.lines_in_current_batch, 16);
+});
+
+test('local variable shadowing in refs, CommonJS exports, and sync overload collisions', async (t) => {
+  const tmp = makeTempDir('shadow-cjs-overload');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/shadow.js': `const x = 100;
+export const fn = (a) => { const x = a + 1; return x; };
+export default function (x) { return x + 2; }
+`,
+    'src/cjs.cjs': `exports.MAX_SIZE = 100;
+exports.handler = (req) => {
+  function nested() {
+    return req;
+  }
+  return nested();
+};
+`,
+    'src/cjs-class.cjs': `module.exports = class Svc {
+  run() {
+    return 1;
+  }
+};
+`,
+    'src/accessors.js': `export class Box {
+  #v = 0;
+  get value() {
+    return this.#v;
+  }
+  set value(v) {
+    this.#v = v;
+  }
+}
+`,
+  });
+
+  const scanned = await scanRepository(tmp, { repoId: 'acme/shadow-cjs' });
+  const symMap = new Map(scanned.symbols.map((s) => [s.id, s]));
+
+  // 1. Local variable shadowing in refs
+  const topConst = symMap.get('sym:src/shadow.js#x:constant');
+  assert.ok(topConst);
+  const fnSym = symMap.get('sym:src/shadow.js#fn:function');
+  const defSym = symMap.get('sym:src/shadow.js#default:function');
+  assert.ok(fnSym);
+  assert.ok(defSym);
+  assert.ok(!fnSym.refs.includes('sym:src/shadow.js#x:constant'));
+  assert.ok(!defSym.refs.includes('sym:src/shadow.js#x:constant'));
+
+  // 2. CommonJS constant, function, nested function, and module.exports class/method
+  const maxSize = symMap.get('sym:src/cjs.cjs#MAX_SIZE:constant');
+  assert.ok(maxSize);
+  assert.equal(maxSize.value, 100);
+  assert.equal(maxSize.exported, true);
+
+  const handler = symMap.get('sym:src/cjs.cjs#handler:function');
+  assert.ok(handler);
+  assert.equal(handler.exported, true);
+
+  const nested = symMap.get('sym:src/cjs.cjs#handler.nested:function');
+  assert.ok(nested);
+
+  const cjsClass = symMap.get('sym:src/cjs-class.cjs#default:class');
+  assert.ok(cjsClass);
+  assert.equal(cjsClass.exported, true);
+
+  const cjsMethod = symMap.get('sym:src/cjs-class.cjs#default.run:method');
+  assert.ok(cjsMethod);
+
+  // 3. Overload collision during sync (getter vs setter on same name)
+  const getterId = 'sym:src/accessors.js#Box.value:method';
+  const setterId = 'sym:src/accessors.js#Box.value:method@2';
+  assert.ok(symMap.has(getterId));
+  assert.ok(symMap.has(setterId));
+
+  const patched = applyPatch(scanned, {
+    symbol_summaries: {
+      [getterId]: 'Getter summary',
+      [setterId]: 'Setter summary',
+    },
+    symbol_details: {
+      [getterId]: {
+        behavior: ['Returns #v.'],
+        inputs: {},
+        outputs: 'Current value.',
+        side_effects: [],
+        errors: [],
+      },
+      [setterId]: {
+        behavior: ['Sets #v.'],
+        inputs: { v: 'New value.' },
+        outputs: 'undefined',
+        side_effects: ['Mutates #v.'],
+        errors: [],
+      },
+    },
+  });
+  assert.equal(patched.ok, true, JSON.stringify(patched.errors));
+
+  // Modify ONLY the getter body while keeping the setter body unchanged
+  writeFiles(tmp, {
+    'src/accessors.js': `export class Box {
+  #v = 0;
+  get value() {
+    return this.#v + 1;
+  }
+  set value(v) {
+    this.#v = v;
+  }
+}
+`,
+  });
+
+  const { index: synced } = await syncRepository(tmp, patched.index);
+  const syncedMap = new Map(synced.symbols.map((s) => [s.id, s]));
+
+  const syncedGetter = syncedMap.get(getterId);
+  const syncedSetter = syncedMap.get(setterId);
+  assert.ok(syncedGetter);
+  assert.ok(syncedSetter);
+  assert.equal(syncedSetter.summary, 'Setter summary');
+  assert.equal(syncedSetter.stale, false);
+  assert.equal(syncedGetter.summary, 'Getter summary');
+  assert.equal(syncedGetter.stale, true);
+});
+
+test('applyPatch rejects invalid/non-string/empty summaries, empty statement, invalid links, and invalid add_links', async (t) => {
+  const tmp = makeTempDir('patch-reject');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/app.js': `export const PORT = 8080;
+export function start() {
+  return PORT;
+}
+`,
+  });
+
+  const base = await scanRepository(tmp, { repoId: 'acme/patch-reject' });
+  const seeded = applyPatch(base, {
+    facts: [
+      {
+        id: 'fact:config:port',
+        category: 'config',
+        statement: 'PORT defaults to 8080.',
+        data: { keys: ['PORT'], defaults: { PORT: 8080 } },
+        sources: [{ file: 'file:src/app.js', symbol: 'sym:src/app.js#PORT:constant', lines: [1, 1] }],
+      },
+    ],
+  });
+  assert.equal(seeded.ok, true, JSON.stringify(seeded.errors));
+
+  // 1. Non-string and whitespace-only file_summaries
+  const nonStrFileSum = applyPatch(seeded.index, {
+    file_summaries: { 'file:src/app.js': 123 },
+  });
+  assert.equal(nonStrFileSum.ok, false);
+  assert.ok(
+    nonStrFileSum.errors.some((e) => e.includes('file_summaries entry must be a non-empty string'))
+  );
+
+  const emptyFileSum = applyPatch(seeded.index, {
+    file_summaries: { 'file:src/app.js': '   ' },
+  });
+  assert.equal(emptyFileSum.ok, false);
+  assert.ok(
+    emptyFileSum.errors.some((e) => e.includes('file_summaries entry must be a non-empty string'))
+  );
+
+  // 2. Empty symbol_summaries
+  const emptySymSum = applyPatch(seeded.index, {
+    symbol_summaries: { 'sym:src/app.js#PORT:constant': '' },
+  });
+  assert.equal(emptySymSum.ok, false);
+  assert.ok(
+    emptySymSum.errors.some((e) => e.includes('symbol_summaries entry must be a non-empty string'))
+  );
+
+  // 3. Empty/whitespace fact statement
+  const emptyStatement = applyPatch(seeded.index, {
+    facts: [
+      {
+        id: 'fact:config:port',
+        category: 'config',
+        statement: '   ',
+        data: { keys: ['PORT'] },
+        sources: [{ file: 'file:src/app.js', symbol: 'sym:src/app.js#PORT:constant', lines: [1, 1] }],
+      },
+    ],
+  });
+  assert.equal(emptyStatement.ok, false);
+  assert.ok(
+    emptyStatement.errors.some((e) => e.includes('fact.statement must be a non-empty string'))
+  );
+
+  // 4. Invalid fact links (non-array)
+  const badLinks = applyPatch(seeded.index, {
+    facts: [
+      {
+        id: 'fact:config:port',
+        category: 'config',
+        statement: 'PORT defaults to 8080.',
+        data: { keys: ['PORT'] },
+        sources: [{ file: 'file:src/app.js', symbol: 'sym:src/app.js#PORT:constant', lines: [1, 1] }],
+        links: 'bad',
+      },
+    ],
+  });
+  assert.equal(badLinks.ok, false);
+  assert.ok(badLinks.errors.some((e) => e.includes('fact.links must be an array')));
+
+  // 5. Invalid add_links entry (empty repo)
+  const badAddLinks = applyPatch(seeded.index, {
+    add_links: [{ fact_id: 'fact:config:port', repo: '', target_id: 'x' }],
+  });
+  assert.equal(badAddLinks.ok, false);
+  assert.ok(
+    badAddLinks.errors.some((e) => e.includes('repo and target_id must be non-empty strings'))
+  );
 });

@@ -7,7 +7,7 @@ import { buildStatus, buildTodo, linkLoadedIndexes, queryIndex } from './lib/lin
 import { applyPatch, validateIndex } from './lib/patch-validate.mjs';
 import { scanRepository, syncRepository } from './lib/repo-scan.mjs';
 
-const HELP_TEXT = `code-to-json CLI (MVP v0.1)
+const HELP_TEXT = `code-to-json CLI (v0.2)
 
 Usage:
   node fact-cli.mjs <command> [options]
@@ -28,9 +28,10 @@ Commands:
   todo      List unenriched or stale files, symbols, and facts in directory batches
               --index <file>      Path to fact_index.json (default: ./fact_index.json)
               --limit <n>         Max files per batch (default: 15)
+              --max-lines <n>     Max cumulative file lines per batch (default: 1500)
               --dir <prefix>      Filter queue to a specific directory subtree (for parallel batches)
 
-  patch     Apply semantic summaries, facts, and links to fact_index.json
+  patch     Apply semantic summaries, file_details, symbol_details, facts, and links to fact_index.json
               --index <file>      Path to fact_index.json (default: ./fact_index.json)
               --input <file|->    JSON patch file path, or '-' to read stdin
 
@@ -84,6 +85,7 @@ async function main() {
       index: { type: 'string' },
       input: { type: 'string' },
       limit: { type: 'string' },
+      'max-lines': { type: 'string' },
       dir: { type: 'string' },
       strict: { type: 'boolean', default: false },
       'no-overwrite': { type: 'boolean', default: false },
@@ -150,8 +152,11 @@ async function main() {
   if (command === 'todo') {
     const indexPath = path.resolve(values.index || './fact_index.json');
     const index = readJsonFile(indexPath);
-    const limit = values.limit ? Number.parseInt(values.limit, 10) : 15;
-    printJson(buildTodo(index, { limit, dir: values.dir || null }));
+    const parsedLimit = values.limit ? Number.parseInt(values.limit, 10) : 15;
+    const limit = Number.isNaN(parsedLimit) ? 15 : parsedLimit;
+    const parsedMaxLines = values['max-lines'] ? Number.parseInt(values['max-lines'], 10) : 1500;
+    const maxLines = Number.isNaN(parsedMaxLines) ? 1500 : parsedMaxLines;
+    printJson(buildTodo(index, { limit, maxLines, dir: values.dir || null }));
     return;
   }
 

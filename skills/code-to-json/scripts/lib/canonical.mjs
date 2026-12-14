@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const INDEX_VERSION = '0.1';
+export const INDEX_VERSION = '0.2';
 
 export const FACT_CATEGORIES = [
   'overview',
@@ -57,7 +57,7 @@ export function uniqueSorted(values) {
   return Array.from(new Set(values)).sort(compareStrings);
 }
 
-function sortObjectKeysDeep(value) {
+export function sortObjectKeysDeep(value) {
   if (Array.isArray(value)) {
     return value.map(sortObjectKeysDeep);
   }
@@ -137,6 +137,7 @@ function canonicalizeFile(file) {
     exports: uniqueSorted(file.exports || []),
     env_keys: uniqueSorted(file.env_keys || []),
     summary: file.summary ?? null,
+    details: file.details ? sortObjectKeysDeep(file.details) : null,
     stale: Boolean(file.stale),
   };
 }
@@ -152,11 +153,25 @@ function canonicalizeSymbol(sym) {
     lines: [sym.lines[0], sym.lines[1]],
     hash: sym.hash,
     signature: sym.signature,
+    params: (sym.params || []).map((p) => ({
+      name: p.name,
+      type: p.type ?? null,
+      default: p.default ?? null,
+      optional: Boolean(p.optional),
+      rest: Boolean(p.rest),
+    })),
+    return_type: sym.return_type ?? null,
+    async: Boolean(sym.async),
+    generator: Boolean(sym.generator),
     value: sym.value !== undefined ? sym.value : null,
     docstring: sym.docstring ?? null,
     calls: uniqueSorted(sym.calls || []),
     refs: uniqueSorted(sym.refs || []),
+    throws: uniqueSorted(sym.throws || []),
+    env_keys: uniqueSorted(sym.env_keys || []),
+    branches: Number.isInteger(sym.branches) && sym.branches >= 0 ? sym.branches : 0,
     summary: sym.summary ?? null,
+    details: sym.details ? sortObjectKeysDeep(sym.details) : null,
     stale: Boolean(sym.stale),
   };
 }
