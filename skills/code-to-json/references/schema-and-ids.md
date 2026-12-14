@@ -86,3 +86,95 @@ Every `fact` **must** include non-empty `data` containing concrete, verbatim val
 
 ### Customizing `fact-taxonomy.json`
 Users can set `"extends_defaults": true` (default) to add custom categories (e.g. `"security"`, `"compliance"`), disable defaults with `null` (`"data": null`), customize `require_coverage` (`"env_keys"`, `"scripts"`, `"schema_files"`), mark a custom category `"linkable": true`, or add/replace `entity_tags` (`"mode": "strict" | "open"`). `todo` prints the resolved `taxonomy` so the agent dynamically follows whatever categories and tags are configured.
+
+---
+
+## 5. Full `patch` Payload Example
+
+```json
+{
+  "file_summaries": {
+    "file:src/orders/create.ts": "Validates incoming OrderInput payloads and persists orders."
+  },
+  "file_details": {
+    "file:src/orders/create.ts": {
+      "role": "Order creation service module",
+      "responsibilities": [
+        "Defines OrderInput payload contract",
+        "Normalizes line items and clamps item quantities",
+        "Persists validated orders via OrderStore"
+      ],
+      "side_effects": ["Writes order records to OrderStore"],
+      "internal_flow": "createOrder normalizes items with normalizeItems, validates customerId/stock, and inserts an order record."
+    }
+  },
+  "file_tags": {
+    "file:src/orders/create.ts": ["domain", "interface"]
+  },
+  "symbol_summaries": {
+    "sym:src/orders/create.ts#OrderInput:interface": "Input payload contract for creating an order.",
+    "sym:src/orders/create.ts#normalizeItems:function": "Internal helper that deduplicates line items and clamps quantities.",
+    "sym:src/orders/create.ts#createOrder:function": "Validates stock and inserts a normalized order record."
+  },
+  "symbol_details": {
+    "sym:src/orders/create.ts#OrderInput:interface": {
+      "purpose": "Defines the required fields for createOrder payloads.",
+      "fields": {
+        "customerId": "Non-empty customer identifier string",
+        "items": "Non-empty array of line items with sku and qty",
+        "currency": "ISO currency code defaulting to 'USD' when omitted"
+      },
+      "invariants": ["items.length >= 1"]
+    },
+    "sym:src/orders/create.ts#normalizeItems:function": {
+      "purpose": "Canonicalizes order line items before persistence.",
+      "behavior": [
+        "Merges duplicate SKUs by summing quantities",
+        "Clamps each item qty to the range 1..99"
+      ],
+      "inputs": {
+        "items": "Raw OrderInput.items array"
+      },
+      "outputs": "Deduplicated OrderItem[] sorted by sku",
+      "side_effects": [],
+      "errors": []
+    },
+    "sym:src/orders/create.ts#createOrder:function": {
+      "purpose": "Creates and persists a validated order.",
+      "behavior": [
+        "Rejects empty customerId or empty items array",
+        "Normalizes line items via normalizeItems and persists order via store.insert"
+      ],
+      "inputs": {
+        "input": "OrderInput payload"
+      },
+      "outputs": "Promise resolving to { orderId: string }",
+      "side_effects": ["Inserts order row into OrderStore"],
+      "errors": ["Throws ValidationError when customerId or items are invalid"]
+    }
+  },
+  "symbol_tags": {
+    "sym:src/orders/create.ts#OrderInput:interface": ["data", "domain"],
+    "sym:src/orders/create.ts#normalizeItems:function": ["domain", "utility"],
+    "sym:src/orders/create.ts#createOrder:function": ["domain", "interface"]
+  },
+  "facts": [
+    {
+      "id": "fact:interface:provider-create-order",
+      "category": "interface",
+      "tags": ["interface", "domain"],
+      "statement": "createOrder exposes order creation over OrderService.",
+      "data": {
+        "role": "provider",
+        "channel": "OrderService",
+        "identifiers": ["createOrder"],
+        "inputs": ["customerId", "items", "currency"],
+        "outputs": ["orderId"]
+      },
+      "sources": [
+        { "file": "file:src/orders/create.ts", "symbol": "sym:src/orders/create.ts#createOrder:function", "lines": [22, 54] }
+      ]
+    }
+  ]
+}
+```

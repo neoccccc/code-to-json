@@ -21,23 +21,11 @@ Every stale fact in `fact-cli.mjs todo` carries one or more deterministic `stale
 
 ---
 
-## 2. Default Scoped 5 `fact_categories` (`required_data` & `require_coverage`)
-
-When no custom `fact-taxonomy.json` overrides them, `fact_index.json` uses the Scoped 5 categories (check `todo.taxonomy.fact_categories` when a custom config is active):
-
-| `category` | Required `data` Keys | Optional `data` Keys | `linkable` | `require_coverage` |
-| :--- | :--- | :--- | :--- | :--- |
-| **`interface`** | `role` (`enum:provider\|consumer`), `channel` (`string`), `identifiers` (`string[]`) | `inputs`, `outputs`, `callback_identifiers`, `values` | `true` | `[]` |
-| **`flow`** | `trigger` (`string`), `steps` (`string[]`) | `outputs`, `values` | `false` | `[]` |
-| **`config`** | `keys` (`string[]`) | `defaults`, `required`, `values` | `false` | `["env_keys"]` |
-| **`operations`** | `commands` (`object\|string[]`) | `files`, `values` | `false` | `["scripts"]` |
-| **`data`** | `name` (`string`), `fields` (`object\|array`) | `format`, `values` | `false` | `["schema_files"]` |
-
-Default strict `entity_tags`: `config`, `data`, `domain`, `interface`, `operations`, `security`, `state`, `utility`.
+`todo.taxonomy` is the runtime source of truth for active `fact_categories` (`required_data`, `require_coverage`) and `entity_tags`.
 
 ---
 
-## 3. Auditing `existing_summary`, `existing_details` & `existing_tags`
+## 2. Auditing `existing_summary`, `existing_details` & `existing_tags`
 
 During `sync`, modified files and symbols keep their previous `summary`, `details`, and `tags` (`existing_summary`, `existing_details`, `existing_tags` in `todo`) with `stale: true`:
 
@@ -51,3 +39,73 @@ During `sync`, modified files and symbols keep their previous `summary`, `detail
 2. **Decide `patch` action:**
    * If `existing_summary`, every field of `existing_details`, and `existing_tags` remain completely accurate and pass `detail_errors` + `tag_errors`, you may clear staleness with `mark_fresh`.
    * Otherwise, emit updated `file_summaries` / `file_details` / `file_tags` and/or `symbol_summaries` / `symbol_details` / `symbol_tags` via `patch`.
+
+---
+
+## 3. Full `patch` Payload Example
+
+```json
+{
+  "file_summaries": {
+    "file:src/upload.js": "Handles multipart upload validation and persistence."
+  },
+  "file_details": {
+    "file:src/upload.js": {
+      "role": "HTTP upload handler module",
+      "responsibilities": [
+        "Defines MAX_BYTES upload size ceiling",
+        "Validates incoming upload payload sizes in handleUpload"
+      ],
+      "side_effects": ["Persists accepted upload payloads to storage"],
+      "internal_flow": "handleUpload checks payload byte length against MAX_BYTES before writing to storage."
+    }
+  },
+  "file_tags": {
+    "file:src/upload.js": ["interface", "security"]
+  },
+  "symbol_summaries": {
+    "sym:src/upload.js#MAX_BYTES:constant": "Maximum permitted upload size in bytes (50MB).",
+    "sym:src/upload.js#handleUpload:function": "Validates payload against 50MB MAX_BYTES limit."
+  },
+  "symbol_details": {
+    "sym:src/upload.js#MAX_BYTES:constant": {
+      "purpose": "Defines the 50MB (52428800 bytes) payload ceiling enforced by handleUpload."
+    },
+    "sym:src/upload.js#handleUpload:function": {
+      "purpose": "Validates and stores uploaded payloads.",
+      "behavior": [
+        "Rejects payloads exceeding MAX_BYTES (50MB)",
+        "Stores validated payload and returns upload metadata"
+      ],
+      "inputs": {
+        "req": "Incoming upload request object"
+      },
+      "outputs": "Promise resolving to stored upload descriptor",
+      "side_effects": ["Writes upload object to storage"],
+      "errors": ["Throws PayloadTooLargeError when payload exceeds MAX_BYTES"]
+    }
+  },
+  "symbol_tags": {
+    "sym:src/upload.js#MAX_BYTES:constant": ["config", "security"],
+    "sym:src/upload.js#handleUpload:function": ["interface", "security"]
+  },
+  "facts": [
+    {
+      "id": "fact:interface:provider-upload",
+      "category": "interface",
+      "tags": ["interface", "security"],
+      "statement": "handleUpload enforces a 50MB payload ceiling.",
+      "data": {
+        "role": "provider",
+        "channel": "HTTP",
+        "identifiers": ["POST /upload"],
+        "values": { "maxMb": 50 }
+      },
+      "sources": [
+        { "file": "file:src/upload.js", "symbol": "sym:src/upload.js#handleUpload:function", "lines": [2, 8] }
+      ]
+    }
+  ],
+  "delete_facts": []
+}
+```
