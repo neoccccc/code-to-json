@@ -1,14 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://code-to-json.local/schemas/fact_index.schema.json",
-  "title": "Codebase Fact Index (v0.2)",
-  "description": "Single-source-of-truth codebase index combining deterministic AST/file facts with source-anchored semantic facts and cross-repo links.",
+  "title": "Codebase Fact Index (v0.3)",
+  "description": "Single-source-of-truth codebase index combining deterministic AST/file facts with dynamic taxonomy-driven tags, source-anchored semantic facts, and cross-repo links.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "snapshot", "repo", "files", "symbols", "facts"],
+  "required": ["version", "snapshot", "taxonomy", "repo", "files", "symbols", "facts"],
   "properties": {
     "$schema": { "type": "string" },
-    "version": { "type": "string", "const": "0.2" },
+    "version": { "type": "string", "const": "0.3" },
     "snapshot": {
       "type": "object",
       "additionalProperties": false,
@@ -17,6 +17,59 @@
         "commit": { "type": ["string", "null"] },
         "dirty": { "type": "boolean" },
         "generated_at": { "type": "string" }
+      }
+    },
+    "taxonomy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "source", "hash", "fact_categories", "entity_tags"],
+      "properties": {
+        "version": { "type": "string", "minLength": 1 },
+        "source": { "type": "string", "minLength": 1 },
+        "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "fact_categories": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["description", "required_data", "optional_data", "linkable", "require_coverage"],
+            "properties": {
+              "description": { "type": "string", "minLength": 1 },
+              "required_data": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": { "type": "string", "minLength": 1 }
+              },
+              "optional_data": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "linkable": { "type": "boolean" },
+              "require_coverage": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": ["env_keys", "scripts", "schema_files"]
+                }
+              }
+            }
+          }
+        },
+        "entity_tags": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["required_on_files", "required_on_symbols", "mode", "values"],
+          "properties": {
+            "required_on_files": { "type": "boolean" },
+            "required_on_symbols": { "type": "boolean" },
+            "mode": { "type": "string", "enum": ["strict", "open"] },
+            "values": {
+              "type": "object",
+              "additionalProperties": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
       }
     },
     "repo": {
@@ -83,6 +136,7 @@
           "imports",
           "exports",
           "env_keys",
+          "tags",
           "summary",
           "details",
           "stale"
@@ -108,6 +162,10 @@
           },
           "exports": { "type": "array", "items": { "type": "string" } },
           "env_keys": { "type": "array", "items": { "type": "string" } },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+          },
           "summary": { "type": ["string", "null"] },
           "details": {
             "type": ["object", "null"],
@@ -161,6 +219,7 @@
           "throws",
           "env_keys",
           "branches",
+          "tags",
           "summary",
           "details",
           "stale"
@@ -223,6 +282,10 @@
           "throws": { "type": "array", "items": { "type": "string" } },
           "env_keys": { "type": "array", "items": { "type": "string" } },
           "branches": { "type": "integer", "minimum": 0 },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+          },
           "summary": { "type": ["string", "null"] },
           "details": {
             "type": ["object", "null"],
@@ -276,6 +339,7 @@
         "required": [
           "id",
           "category",
+          "tags",
           "statement",
           "data",
           "links",
@@ -286,20 +350,15 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^fact:(overview|architecture|interface|data|flow|config|operations|constraint):[a-z0-9]+(-[a-z0-9]+)*$"
+            "pattern": "^fact:[a-z][a-z0-9-]*:[a-z0-9]+(-[a-z0-9]+)*$"
           },
           "category": {
             "type": "string",
-            "enum": [
-              "overview",
-              "architecture",
-              "interface",
-              "data",
-              "flow",
-              "config",
-              "operations",
-              "constraint"
-            ]
+            "pattern": "^[a-z][a-z0-9-]*$"
+          },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
           },
           "statement": { "type": "string", "minLength": 1 },
           "data": {

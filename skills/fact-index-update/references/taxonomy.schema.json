@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://code-to-json.local/schemas/taxonomy.schema.json",
+  "title": "Fact Index Taxonomy Configuration (v0.1)",
+  "description": "User-configurable taxonomy (`fact-taxonomy.json`, `.fact-index/taxonomy.json`, or `--config <file>`) controlling dynamic fact_categories and entity_tags.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "type": "string", "minLength": 1 },
+    "extends_defaults": {
+      "type": "boolean",
+      "default": true,
+      "description": "When true (default), merges custom definitions over the built-in Scoped 5 fact_categories and 8 entity_tags."
+    },
+    "fact_categories": {
+      "type": "object",
+      "description": "Map of kebab-case category names to definitions (or `null` to disable a default category when extending defaults).",
+      "propertyNames": { "pattern": "^[a-z][a-z0-9-]*$" },
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "null" },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["description", "required_data"],
+            "properties": {
+              "description": { "type": "string", "minLength": 1 },
+              "required_data": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Type spec: `enum:a|b` or pipe-separated union of `string`, `string[]`, `array`, `object`, `boolean`, `number`."
+                }
+              },
+              "optional_data": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "linkable": { "type": "boolean", "default": false },
+              "require_coverage": {
+                "oneOf": [
+                  { "type": "null" },
+                  { "type": "string", "enum": ["env_keys", "scripts", "schema_files"] },
+                  {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["env_keys", "scripts", "schema_files"] }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "entity_tags": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "extends_defaults": { "type": "boolean" },
+        "required_on_files": { "type": "boolean", "default": true },
+        "required_on_symbols": { "type": "boolean", "default": true },
+        "mode": { "type": "string", "enum": ["strict", "open"], "default": "strict" },
+        "values": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z][a-z0-9-]*$" },
+          "additionalProperties": {
+            "type": ["string", "null"]
+          }
+        }
+      }
+    }
+  }
+}

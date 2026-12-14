@@ -7,7 +7,7 @@ import { buildStatus, buildTodo, linkLoadedIndexes, queryIndex } from './lib/lin
 import { applyPatch, validateIndex } from './lib/patch-validate.mjs';
 import { scanRepository, syncRepository } from './lib/repo-scan.mjs';
 
-const HELP_TEXT = `code-to-json CLI (v0.2)
+const HELP_TEXT = `code-to-json CLI (v0.3)
 
 Usage:
   node fact-cli.mjs <command> [options]
@@ -17,10 +17,12 @@ Commands:
               --repo <dir>        Target repository root (default: .)
               --out <file>        Output JSON path (default: <repo>/fact_index.json)
               --repo-id <id>      Explicit repo ID override (e.g. org/service)
+              --config <file>     Optional taxonomy config JSON (default: auto-discover fact-taxonomy.json)
 
   sync      Incrementally update existing fact_index.json after code/PR changes
               --repo <dir>        Target repository root (default: .)
               --index <file>      Existing fact_index.json (default: <repo>/fact_index.json)
+              --config <file>     Optional taxonomy config JSON (default: auto-discover or preserve existing)
 
   status    Print coverage and staleness summary for fact_index.json
               --index <file>      Path to fact_index.json (default: ./fact_index.json)
@@ -31,25 +33,28 @@ Commands:
               --max-lines <n>     Max cumulative file lines per batch (default: 1500)
               --dir <prefix>      Filter queue to a specific directory subtree (for parallel batches)
 
-  patch     Apply semantic summaries, file_details, symbol_details, facts, and links to fact_index.json
+  patch     Apply semantic summaries, file_details, file_tags, symbol_details, symbol_tags, facts, and links
               --index <file>      Path to fact_index.json (default: ./fact_index.json)
               --input <file|->    JSON patch file path, or '-' to read stdin
 
-  validate  Validate structure, IDs, required concrete data, and source bounds
+  validate  Validate structure, IDs, taxonomy tags, required concrete data, and source bounds
               --index <file>      Path to fact_index.json (default: ./fact_index.json)
-              --strict            Fail if any file, symbol, or fact has stale=true
+              --config <file>     Optional taxonomy config JSON to verify hash match against index
+              --repo <dir>        Repository root for relative config paths (default: index parent dir)
+              --strict            Fail if any file, symbol, or fact is stale or completeness gates fail
 
-  link      Resolve cross-repo package and provider/consumer interface links
+  link      Resolve cross-repo package and linkable provider/consumer facts
               <index1> <index2> [...]   Paths to two or more fact_index.json files
 
   query     Slice fact_index.json for downstream Document Contracts
               --index <file>      Path to fact_index.json (default: ./fact_index.json)
-              --section <name>    all | repo | files | symbols | facts (default: all)
+              --section <name>    all | repo | taxonomy | files | symbols | facts (default: all)
               --category <cat>    Filter facts by category
+              --tag <tag>         Filter files, symbols, and facts by tag
               --id <id>           Filter exact entity ID
               --file <path>       Filter by source file path or file: ID
               --exported-only     Only return exported symbols
-              --role <role>       provider | consumer (for interface facts)
+              --role <role>       provider | consumer (for linkable interface facts)
               --identifier <str>  Match interface identifier
               --search <text>     Case-insensitive substring filter
 `;
@@ -82,6 +87,7 @@ async function main() {
       repo: { type: 'string' },
       out: { type: 'string' },
       'repo-id': { type: 'string' },
+      config: { type: 'string' },
       index: { type: 'string' },
       input: { type: 'string' },
       limit: { type: 'string' },
@@ -91,6 +97,7 @@ async function main() {
       'no-overwrite': { type: 'boolean', default: false },
       section: { type: 'string' },
       category: { type: 'string' },
+      tag: { type: 'string' },
       id: { type: 'string' },
       file: { type: 'string' },
       'exported-only': { type: 'boolean', default: false },
@@ -112,6 +119,7 @@ async function main() {
     const index = await scanRepository(repoRoot, {
       outPath,
       repoId: values['repo-id'] || null,
+      configPath: values.config ? path.resolve(values.config) : null,
     });
     writeCanonicalIndex(outPath, index);
     printJson({
@@ -130,7 +138,10 @@ async function main() {
       throw new Error(`Existing index not found at '${indexPath}'. Run 'scan' first.`);
     }
     const existing = readJsonFile(indexPath);
-    const { index, report } = await syncRepository(repoRoot, existing, { outPath: indexPath });
+    const { index, report } = await syncRepository(repoRoot, existing, {
+      outPath: indexPath,
+      configPath: values.config ? path.resolve(values.config) : null,
+    });
     writeCanonicalIndex(indexPath, index);
     printJson({
       ok: true,
@@ -184,7 +195,11 @@ async function main() {
   if (command === 'validate') {
     const indexPath = path.resolve(values.index || './fact_index.json');
     const index = readJsonFile(indexPath);
-    const result = validateIndex(index, { strict: values.strict });
+    const result = validateIndex(index, {
+      strict: values.strict,
+      configPath: values.config ? path.resolve(values.config) : null,
+      repoRoot: values.repo ? path.resolve(values.repo) : path.dirname(indexPath),
+    });
     printJson({
       ok: result.ok,
       strict: values.strict,
@@ -224,6 +239,7 @@ async function main() {
     const slice = queryIndex(index, {
       section: values.section || 'all',
       category: values.category || null,
+      tag: values.tag || null,
       id: values.id || null,
       file: values.file || null,
       exportedOnly: values['exported-only'],

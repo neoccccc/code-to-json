@@ -1,6 +1,5 @@
 import path from 'node:path';
 import {
-  FACT_CATEGORIES,
   canonicalizeIndex,
   compareStrings,
   extractEmbeddedIdsFromData,
@@ -11,9 +10,15 @@ import {
   computeCompletenessGaps,
   fileRequiresSummary,
   symbolRequiresSummary,
+  validateEntityTags,
   validateFileDetails,
   validateSymbolDetails,
 } from './patch-validate.mjs';
+import {
+  getFactCategoryNames,
+  getTaxonomyFromIndex,
+  isLinkableFactCategory,
+} from './taxonomy.mjs';
 
 function normalizeTemplateIdentifier(idStr) {
   if (typeof idStr !== 'string') return '';
@@ -132,13 +137,14 @@ export function linkLoadedIndexes(entries) {
     }
   }
 
-  // Collect providers and consumers across repos
+  // Collect providers and consumers across repos using categories marked `linkable: true`
   const providers = [];
   const consumers = [];
   for (const { index } of cloned) {
     const repoId = index.repo.id;
+    const taxonomy = getTaxonomyFromIndex(index);
     for (const fact of index.facts || []) {
-      if (fact.category !== 'interface' || !fact.data) continue;
+      if (!isLinkableFactCategory(fact.category, taxonomy) || !fact.data) continue;
       if (fact.data.role === 'provider') {
         providers.push({ repoId, fact });
       } else if (fact.data.role === 'consumer') {
@@ -256,6 +262,7 @@ export function linkLoadedIndexes(entries) {
       unmatchedConsumers.push({
         repo: consumer.repoId,
         fact_id: consumer.fact.id,
+        category: consumer.fact.category,
         channel: consumer.fact.data.channel,
         identifiers: consumer.fact.data.identifiers || [],
       });
@@ -280,6 +287,8 @@ export function linkLoadedIndexes(entries) {
 }
 
 export function buildStatus(index) {
+  const taxonomy = getTaxonomyFromIndex(index);
+  const categoryNames = getFactCategoryNames(taxonomy);
   const files = index.files || [];
   const symbols = index.symbols || [];
 
@@ -287,6 +296,12 @@ export function buildStatus(index) {
   const filesSummarized = files.filter((f) => Boolean(f.summary && f.summary.trim())).length;
   const filesDetailed = files.filter((f) =>
     Boolean(f.details && validateFileDetails(f, f.details).length === 0)
+  ).length;
+  const filesTagged = files.filter(
+    (f) =>
+      !fileRequiresSummary(f) ||
+      !taxonomy.entity_tags?.required_on_files ||
+      validateEntityTags(f.id, f.tags || [], taxonomy, { required: true }).length === 0
   ).length;
   const filesStale = files.filter((f) => f.stale).length;
 
@@ -297,10 +312,16 @@ export function buildStatus(index) {
   const symbolsDetailed = symbols.filter((s) =>
     Boolean(s.details && validateSymbolDetails(s, s.details).length === 0)
   ).length;
+  const symbolsTagged = symbols.filter(
+    (s) =>
+      !symbolRequiresSummary(s) ||
+      !taxonomy.entity_tags?.required_on_symbols ||
+      validateEntityTags(s.id, s.tags || [], taxonomy, { required: true }).length === 0
+  ).length;
   const symbolsStale = symbols.filter((s) => s.stale).length;
 
   const byCategory = {};
-  for (const cat of FACT_CATEGORIES) {
+  for (const cat of categoryNames) {
     byCategory[cat] = 0;
   }
   let factsStale = 0;
@@ -317,12 +338,22 @@ export function buildStatus(index) {
     repo_id: index.repo?.id,
     commit: index.snapshot?.commit,
     dirty: index.snapshot?.dirty,
+    taxonomy: {
+      version: taxonomy.version,
+      source: taxonomy.source,
+      hash: taxonomy.hash,
+      fact_categories: categoryNames,
+      entity_tags_mode: taxonomy.entity_tags.mode,
+      entity_tags_count: Object.keys(taxonomy.entity_tags.values || {}).length,
+    },
     files: {
       total: filesTotal,
       summarized: filesSummarized,
       unsummarized_required: gaps.unsummarizedFiles.length,
       detailed: filesDetailed,
       undetailed_required: gaps.undetailedFiles.length,
+      tagged: filesTagged,
+      untagged_required: gaps.untaggedFiles.length,
       stale: filesStale,
     },
     symbols: {
@@ -331,6 +362,8 @@ export function buildStatus(index) {
       undocumented_required: gaps.undocumentedSymbols.length,
       detailed: symbolsDetailed,
       undetailed_required: gaps.undetailedSymbols.length,
+      tagged: symbolsTagged,
+      untagged_required: gaps.untaggedSymbols.length,
       stale: symbolsStale,
     },
     facts: {
@@ -338,13 +371,16 @@ export function buildStatus(index) {
       stale: factsStale,
       by_category: byCategory,
       cross_repo_links: crossRepoLinks,
-      uncovered_directories: gaps.uncoveredDirectories.length,
       uncovered_env_keys: gaps.uncoveredEnvKeys.length,
+      uncovered_scripts: gaps.uncoveredScripts.length,
+      uncovered_schema_files: gaps.uncoveredSchemaFiles.length,
     },
   };
 }
 
 export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {}) {
+  const taxonomy = getTaxonomyFromIndex(index);
+  const categoryNames = getFactCategoryNames(taxonomy);
   const staleFactList = (index.facts || []).filter((f) => f.stale);
   const staleFactSet = new Set(staleFactList.map((f) => f.id));
   const staleDepsByFact = new Map();
@@ -394,7 +430,13 @@ export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {
     const detailErrors =
       s.details !== null && s.details !== undefined ? validateSymbolDetails(s, s.details) : [];
     const needsDetails = symbolRequiresSummary(s) && (!s.details || detailErrors.length > 0);
-    if (!(s.stale || needsSummary || needsDetails)) continue;
+    const symTagsRequired =
+      symbolRequiresSummary(s) && Boolean(taxonomy.entity_tags?.required_on_symbols);
+    const tagErrors = validateEntityTags(s.id, s.tags || [], taxonomy, {
+      required: symTagsRequired,
+    });
+    const needsTags = symTagsRequired && tagErrors.length > 0;
+    if (!(s.stale || needsSummary || needsDetails || needsTags)) continue;
 
     if (!symbolsByFileId.has(s.file)) symbolsByFileId.set(s.file, []);
     const symEntry = {
@@ -408,6 +450,8 @@ export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {
       needs_summary: needsSummary,
       needs_details: needsDetails,
       detail_errors: detailErrors,
+      needs_tags: needsTags,
+      tag_errors: tagErrors,
       params: s.params || [],
       return_type: s.return_type ?? null,
       async: Boolean(s.async),
@@ -419,33 +463,42 @@ export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {
     if (s.stale) {
       symEntry.existing_summary = s.summary ?? null;
       symEntry.existing_details = s.details ?? null;
+      symEntry.existing_tags = s.tags || [];
     }
     symbolsByFileId.get(s.file).push(symEntry);
   }
 
-  const uncoveredDirSet = new Set(gaps.uncoveredDirectories.map((d) => d.directory));
+  const uncoveredSchemaFileSet = new Set(gaps.uncoveredSchemaFiles.map((f) => f.id));
 
   const fileMetaById = new Map();
   // Include a file in the queue if:
-  // 1) file is stale, 2) file requires summary/details & lacks valid ones, 3) file has undocumented/undetailed/stale symbols, OR 4) file sits in an uncovered directory!
+  // 1) file is stale, 2) file needs summary/details/tags, 3) file has symbols needing work, OR 4) file is an uncovered schema file
   const filesNeedingAttention = (index.files || []).filter((f) => {
     if (!matchesDir(f.path)) return false;
-    const fDir = path.posix.dirname(f.path);
     const needsFileSummary = fileRequiresSummary(f) && (!f.summary || !f.summary.trim());
     const fileDetailErrors =
       f.details !== null && f.details !== undefined ? validateFileDetails(f, f.details) : [];
     const needsFileDetails = fileRequiresSummary(f) && (!f.details || fileDetailErrors.length > 0);
+    const fileTagsRequired =
+      fileRequiresSummary(f) && Boolean(taxonomy.entity_tags?.required_on_files);
+    const fileTagErrors = validateEntityTags(f.id, f.tags || [], taxonomy, {
+      required: fileTagsRequired,
+    });
+    const needsFileTags = fileTagsRequired && fileTagErrors.length > 0;
     const needsAttention =
       f.stale ||
       needsFileSummary ||
       needsFileDetails ||
+      needsFileTags ||
       symbolsByFileId.has(f.id) ||
-      uncoveredDirSet.has(fDir);
+      uncoveredSchemaFileSet.has(f.id);
     if (needsAttention) {
       fileMetaById.set(f.id, {
         needsFileSummary,
         needsFileDetails,
         fileDetailErrors,
+        needsFileTags,
+        fileTagErrors,
       });
     }
     return needsAttention;
@@ -484,7 +537,9 @@ export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {
       needs_file_summary: meta.needsFileSummary,
       needs_file_details: meta.needsFileDetails,
       detail_errors: meta.fileDetailErrors,
-      directory_needs_facts: uncoveredDirSet.has(fDir),
+      needs_file_tags: meta.needsFileTags,
+      tag_errors: meta.fileTagErrors,
+      needs_schema_fact: uncoveredSchemaFileSet.has(f.id),
       exports: f.exports,
       env_keys: f.env_keys,
       symbols_needing_summary: fileSyms,
@@ -492,11 +547,12 @@ export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {
     if (f.stale) {
       fileEntry.existing_summary = f.summary ?? null;
       fileEntry.existing_details = f.details ?? null;
+      fileEntry.existing_tags = f.tags || [];
     }
     groupedByDir[fDir].push(fileEntry);
   }
 
-  const missingCategories = FACT_CATEGORIES.filter(
+  const missingCategories = categoryNames.filter(
     (cat) => !(index.facts || []).some((f) => f.category === cat)
   );
 
@@ -506,11 +562,20 @@ export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {
     gaps.undocumentedSymbols.length === 0 &&
     gaps.undetailedFiles.length === 0 &&
     gaps.undetailedSymbols.length === 0 &&
+    gaps.untaggedFiles.length === 0 &&
+    gaps.untaggedSymbols.length === 0 &&
     gaps.uncoveredEnvKeys.length === 0 &&
-    gaps.uncoveredDirectories.length === 0 &&
-    (index.facts || []).length > 0;
+    gaps.uncoveredScripts.length === 0 &&
+    gaps.uncoveredSchemaFiles.length === 0 &&
+    ((index.files || []).length === 0 || (index.facts || []).length > 0);
 
   return {
+    taxonomy: {
+      source: taxonomy.source,
+      hash: taxonomy.hash,
+      fact_categories: taxonomy.fact_categories,
+      entity_tags: taxonomy.entity_tags,
+    },
     progress: {
       complete: isComplete,
       stale_facts_remaining: staleFacts.length,
@@ -518,8 +583,11 @@ export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {
       undocumented_symbols_remaining: gaps.undocumentedSymbols.length,
       undetailed_files_remaining: gaps.undetailedFiles.length,
       undetailed_symbols_remaining: gaps.undetailedSymbols.length,
-      uncovered_directories_remaining: gaps.uncoveredDirectories,
+      untagged_files_remaining: gaps.untaggedFiles.length,
+      untagged_symbols_remaining: gaps.untaggedSymbols.length,
       uncovered_env_keys_remaining: gaps.uncoveredEnvKeys,
+      uncovered_scripts_remaining: gaps.uncoveredScripts,
+      uncovered_schema_files_remaining: gaps.uncoveredSchemaFiles,
       files_in_current_batch: batchFiles.length,
       lines_in_current_batch: cumLines,
       total_files_in_queue: filesNeedingAttention.length,
@@ -536,6 +604,7 @@ export function queryIndex(index, filters = {}) {
   const {
     section = 'all',
     category = null,
+    tag = null,
     id = null,
     file = null,
     exportedOnly = false,
@@ -552,8 +621,17 @@ export function queryIndex(index, filters = {}) {
     return JSON.stringify(obj).toLowerCase().includes(needle);
   };
 
+  const matchesTag = (obj) => {
+    if (!tag) return true;
+    return Array.isArray(obj.tags) && obj.tags.includes(tag);
+  };
+
   if (section === 'repo') {
     return { snapshot: index.snapshot, repo: index.repo };
+  }
+
+  if (section === 'taxonomy') {
+    return { taxonomy: getTaxonomyFromIndex(index) };
   }
 
   const out = {};
@@ -566,6 +644,7 @@ export function queryIndex(index, filters = {}) {
     out.files = (index.files || []).filter((f) => {
       if (id && f.id !== id) return false;
       if (normFile && f.id !== normFile) return false;
+      if (!matchesTag(f)) return false;
       return matchesSearch(f);
     });
   }
@@ -575,6 +654,7 @@ export function queryIndex(index, filters = {}) {
       if (id && s.id !== id) return false;
       if (normFile && s.file !== normFile) return false;
       if (exportedOnly && !s.exported) return false;
+      if (!matchesTag(s)) return false;
       return matchesSearch(s);
     });
   }
@@ -590,6 +670,7 @@ export function queryIndex(index, filters = {}) {
         const cbIds = f.data?.callback_identifiers || [];
         if (!identifiersIntersect([identifier], [...ids, ...cbIds])) return false;
       }
+      if (!matchesTag(f)) return false;
       return matchesSearch(f);
     });
   }

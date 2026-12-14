@@ -1,13 +1,20 @@
 import path from 'node:path';
 import {
-  FACT_CATEGORIES,
-  FACT_ID_REGEX,
   INDEX_VERSION,
   canonicalizeIndex,
   extractEmbeddedIdsFromData,
   hashFactContent,
   uniqueSorted,
 } from './canonical.mjs';
+import {
+  KEBAB_NAME_REGEX,
+  getFactCategoryNames,
+  getTaxonomyFromIndex,
+  isValidFactIdForTaxonomy,
+  matchesTypeSpec,
+  resolveTaxonomy,
+  validateResolvedTaxonomy,
+} from './taxonomy.mjs';
 
 const PROSE_OR_META_LANGUAGES = new Set(['markdown', 'other']);
 const FILE_DETAIL_KEYS = new Set(['role', 'responsibilities', 'side_effects', 'internal_flow', 'notes']);
@@ -204,7 +211,87 @@ export function validateSymbolDetails(sym, details) {
   return errors;
 }
 
+export function validateEntityTags(entityId, tags, taxonomy, { required = false } = {}) {
+  const errors = [];
+  if (!Array.isArray(tags)) {
+    errors.push(`${entityId}: tags must be an array of kebab-case strings.`);
+    return errors;
+  }
+
+  for (const tag of tags) {
+    if (!isNonEmptyString(tag) || !KEBAB_NAME_REGEX.test(tag)) {
+      errors.push(`${entityId}: invalid tag '${tag}' (must match ${KEBAB_NAME_REGEX}).`);
+    }
+  }
+
+  if (required && tags.length === 0) {
+    errors.push(`${entityId}: tags must be a non-empty string[].`);
+  }
+
+  const tagConfig = taxonomy?.entity_tags || {};
+  if (tagConfig.mode === 'strict') {
+    const allowedMap = tagConfig.values || {};
+    const allowedList = Object.keys(allowedMap).sort().join(', ');
+    for (const tag of tags) {
+      if (isNonEmptyString(tag) && !Object.prototype.hasOwnProperty.call(allowedMap, tag)) {
+        errors.push(`${entityId}: unknown tag '${tag}' (allowed: ${allowedList}).`);
+      }
+    }
+  }
+
+  return errors;
+}
+
+export function isSchemaFile(file) {
+  const lowerPath = String(file?.path || '').toLowerCase();
+  const ext = path.posix.extname(lowerPath);
+  return (
+    ext === '.sql' ||
+    ext === '.prisma' ||
+    ext === '.graphql' ||
+    ext === '.gql' ||
+    ext === '.proto' ||
+    lowerPath.endsWith('.schema.json')
+  );
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isScriptCoveredByCommands(scriptName, scriptCmd, commands) {
+  const escaped = escapeRegExp(scriptName);
+  const cmdInvokeRegex = new RegExp(`(?:^|\\s)(?:npm|pnpm|yarn|bun)\\s+(?:run\\s+)?${escaped}(?:\\s|$)`);
+
+  if (isPlainObject(commands)) {
+    if (Object.prototype.hasOwnProperty.call(commands, scriptName)) {
+      return true;
+    }
+    for (const val of Object.values(commands)) {
+      if (typeof val !== 'string') continue;
+      const trimmed = val.trim();
+      if (trimmed === scriptCmd.trim() || cmdInvokeRegex.test(trimmed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (Array.isArray(commands)) {
+    for (const entry of commands) {
+      if (typeof entry !== 'string') continue;
+      const trimmed = entry.trim();
+      if (trimmed === scriptName || trimmed === scriptCmd.trim() || cmdInvokeRegex.test(trimmed)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 export function computeCompletenessGaps(index) {
+  const taxonomy = getTaxonomyFromIndex(index);
   const files = index.files || [];
   const symbols = index.symbols || [];
   const facts = index.facts || [];
@@ -225,135 +312,126 @@ export function computeCompletenessGaps(index) {
     (s) => symbolRequiresSummary(s) && (!s.details || validateSymbolDetails(s, s.details).length > 0)
   );
 
-  // Collect all `process.env.<KEY>` keys read in code vs documented in `config` facts
-  const allEnvKeys = new Map(); // envKey -> Set<filePath>
-  for (const f of files) {
-    for (const k of f.env_keys || []) {
-      if (!allEnvKeys.has(k)) allEnvKeys.set(k, new Set());
-      allEnvKeys.get(k).add(f.path);
+  const untaggedFiles = files.filter(
+    (f) =>
+      fileRequiresSummary(f) &&
+      taxonomy.entity_tags?.required_on_files &&
+      validateEntityTags(f.id, f.tags || [], taxonomy, { required: true }).length > 0
+  );
+
+  const untaggedSymbols = symbols.filter(
+    (s) =>
+      symbolRequiresSummary(s) &&
+      taxonomy.entity_tags?.required_on_symbols &&
+      validateEntityTags(s.id, s.tags || [], taxonomy, { required: true }).length > 0
+  );
+
+  const categoriesWithRule = (rule) =>
+    new Set(
+      Object.entries(taxonomy.fact_categories || {})
+        .filter(([, def]) => Array.isArray(def.require_coverage) && def.require_coverage.includes(rule))
+        .map(([cat]) => cat)
+    );
+
+  // 1. Collect all `process.env.<KEY>` keys read in code vs documented in `env_keys`-coverage facts
+  const envCategories = categoriesWithRule('env_keys');
+  let uncoveredEnvKeys = [];
+  if (envCategories.size > 0) {
+    const allEnvKeys = new Map(); // envKey -> Set<filePath>
+    for (const f of files) {
+      for (const k of f.env_keys || []) {
+        if (!allEnvKeys.has(k)) allEnvKeys.set(k, new Set());
+        allEnvKeys.get(k).add(f.path);
+      }
     }
+    const documentedConfigKeys = new Set();
+    for (const fact of facts) {
+      if (envCategories.has(fact.category) && Array.isArray(fact.data?.keys)) {
+        for (const k of fact.data.keys) {
+          documentedConfigKeys.add(String(k).trim());
+        }
+      }
+    }
+    uncoveredEnvKeys = [...allEnvKeys.keys()]
+      .filter((k) => !documentedConfigKeys.has(k))
+      .sort()
+      .map((k) => ({ key: k, files: [...allEnvKeys.get(k)].sort() }));
   }
-  const documentedConfigKeys = new Set();
-  for (const fact of facts) {
-    if (fact.category === 'config' && Array.isArray(fact.data?.keys)) {
-      for (const k of fact.data.keys) {
-        documentedConfigKeys.add(String(k).trim());
+
+  // 2. Collect all `repo.scripts` vs `scripts`-coverage facts
+  const scriptCategories = categoriesWithRule('scripts');
+  const uncoveredScripts = [];
+  if (scriptCategories.size > 0) {
+    const scriptFacts = facts.filter((f) => scriptCategories.has(f.category));
+    for (const [scriptName, scriptCmd] of Object.entries(index.repo?.scripts || {}).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0
+    )) {
+      const covered = scriptFacts.some((fact) =>
+        isScriptCoveredByCommands(scriptName, scriptCmd, fact.data?.commands)
+      );
+      if (!covered) {
+        uncoveredScripts.push({ script: scriptName, command: scriptCmd });
       }
     }
   }
-  const uncoveredEnvKeys = [...allEnvKeys.keys()]
-    .filter((k) => !documentedConfigKeys.has(k))
-    .sort()
-    .map((k) => ({ key: k, files: [...allEnvKeys.get(k)].sort() }));
 
-  // Collect all source code directories vs directories cited by at least one `fact`
-  const codeDirs = new Map(); // dir -> fileCount
-  for (const f of files) {
-    if (f.language === 'javascript' || f.language === 'typescript') {
-      const dir = path.posix.dirname(f.path);
-      codeDirs.set(dir, (codeDirs.get(dir) || 0) + 1);
+  // 3. Collect all non-JS schema files vs `schema_files`-coverage facts
+  const schemaCategories = categoriesWithRule('schema_files');
+  const uncoveredSchemaFiles = [];
+  if (schemaCategories.size > 0) {
+    const coveredFileIds = new Set();
+    for (const fact of facts) {
+      if (!schemaCategories.has(fact.category)) continue;
+      for (const src of fact.sources || []) {
+        if (src.file) coveredFileIds.add(src.file);
+      }
+      for (const embFileId of extractEmbeddedIdsFromData(fact.data).files) {
+        coveredFileIds.add(embFileId);
+      }
     }
+    for (const f of files) {
+      if (isSchemaFile(f) && !coveredFileIds.has(f.id)) {
+        uncoveredSchemaFiles.push({ id: f.id, path: f.path, language: f.language });
+      }
+    }
+    uncoveredSchemaFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   }
-
-  const filePathById = new Map(files.map((f) => [f.id, f.path]));
-  const coveredDirs = new Set();
-  for (const fact of facts) {
-    for (const src of fact.sources || []) {
-      const p = filePathById.get(src.file);
-      if (p) coveredDirs.add(path.posix.dirname(p));
-    }
-    for (const embFileId of extractEmbeddedIdsFromData(fact.data).files) {
-      const p = filePathById.get(embFileId);
-      if (p) coveredDirs.add(path.posix.dirname(p));
-    }
-  }
-
-  const uncoveredDirectories = [...codeDirs.entries()]
-    .filter(([dir]) => !coveredDirs.has(dir))
-    .map(([dir, codeFileCount]) => ({ directory: dir, code_files: codeFileCount }))
-    .sort((a, b) => (a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0));
 
   return {
     unsummarizedFiles,
     undocumentedSymbols,
     undetailedFiles,
     undetailedSymbols,
+    untaggedFiles,
+    untaggedSymbols,
     uncoveredEnvKeys,
-    uncoveredDirectories,
+    uncoveredScripts,
+    uncoveredSchemaFiles,
   };
 }
 
-export function validateFactDataByCategory(factId, category, data) {
+export function validateFactDataByCategory(factId, category, data, taxonomy = null) {
+  const activeTaxonomy = taxonomy || getTaxonomyFromIndex(null);
   const errors = [];
   if (!isPlainNonEmptyObject(data)) {
     errors.push(`${factId}: fact.data is required and must be a non-empty object with concrete code values.`);
     return errors;
   }
 
-  switch (category) {
-    case 'overview':
-      if (!isNonEmptyStringArray(data.entrypoints)) {
-        errors.push(`${factId}: overview fact.data must include non-empty 'entrypoints' (string[]).`);
-      }
-      break;
-    case 'architecture':
-      if (!isNonEmptyStringArray(data.targets)) {
-        errors.push(`${factId}: architecture fact.data must include non-empty 'targets' (string[]).`);
-      }
-      break;
-    case 'interface':
-      if (data.role !== 'provider' && data.role !== 'consumer') {
-        errors.push(`${factId}: interface fact.data.role must be 'provider' or 'consumer'.`);
-      }
-      if (typeof data.channel !== 'string' || !data.channel.trim()) {
-        errors.push(`${factId}: interface fact.data.channel must be a non-empty string.`);
-      }
-      if (!isNonEmptyStringArray(data.identifiers)) {
-        errors.push(`${factId}: interface fact.data.identifiers must be a non-empty string[].`);
-      }
-      break;
-    case 'data':
-      if (typeof data.name !== 'string' || !data.name.trim()) {
-        errors.push(`${factId}: data fact.data.name must be a non-empty string.`);
-      }
-      if (
-        !(Array.isArray(data.fields) && data.fields.length > 0) &&
-        !isPlainNonEmptyObject(data.fields)
-      ) {
-        errors.push(`${factId}: data fact.data.fields must be a non-empty array or object.`);
-      }
-      break;
-    case 'flow':
-      if (typeof data.trigger !== 'string' || !data.trigger.trim()) {
-        errors.push(`${factId}: flow fact.data.trigger must be a non-empty string.`);
-      }
-      if (!isNonEmptyStringArray(data.steps)) {
-        errors.push(`${factId}: flow fact.data.steps must be a non-empty string[].`);
-      }
-      break;
-    case 'config':
-      if (!isNonEmptyStringArray(data.keys)) {
-        errors.push(`${factId}: config fact.data.keys must be a non-empty string[].`);
-      }
-      break;
-    case 'operations':
-      if (
-        !isNonEmptyStringArray(data.commands) &&
-        !isPlainNonEmptyObject(data.commands)
-      ) {
-        errors.push(`${factId}: operations fact.data.commands must be a non-empty array or object.`);
-      }
-      break;
-    case 'constraint':
-      if (!isNonEmptyStringArray(data.targets)) {
-        errors.push(`${factId}: constraint fact.data.targets must be a non-empty string[].`);
-      }
-      if (!isPlainNonEmptyObject(data.values)) {
-        errors.push(`${factId}: constraint fact.data.values must be a non-empty object of concrete values.`);
-      }
-      break;
-    default:
-      errors.push(`${factId}: unknown category '${category}'.`);
+  const catDef = activeTaxonomy.fact_categories?.[category];
+  if (!catDef) {
+    const allowed = getFactCategoryNames(activeTaxonomy).join(', ');
+    errors.push(`${factId}: unknown category '${category}' (allowed: ${allowed}).`);
+    return errors;
+  }
+
+  for (const [reqKey, typeSpec] of Object.entries(catDef.required_data || {})) {
+    const val = data[reqKey];
+    if (val === undefined || val === null || !matchesTypeSpec(val, typeSpec)) {
+      errors.push(
+        `${factId}: ${category} fact.data.${reqKey} must satisfy '${typeSpec}'.`
+      );
+    }
   }
 
   return errors;
@@ -366,15 +444,18 @@ export function validateFactDataByCategory(factId, category, data) {
  * Supported patch keys:
  * - `file_summaries`: `{ "file:src/a.js": "Summary..." }`
  * - `file_details`: `{ "file:src/a.js": { role, responsibilities, ... } }`
+ * - `file_tags`: `{ "file:src/a.js": ["domain", "interface"] }`
  * - `symbol_summaries`: `{ "sym:src/a.js#fn:function": "Summary..." }`
  * - `symbol_details`: `{ "sym:src/a.js#fn:function": { purpose/behavior, ... } }`
- * - `facts`: `[ { id, category, statement, data, sources, links? } ]` (upserts by `id`, preserving manual links unless `links` explicitly passed)
+ * - `symbol_tags`: `{ "sym:src/a.js#fn:function": ["domain"] }`
+ * - `facts`: `[ { id, category, tags?, statement, data, sources, links? } ]` (upserts by `id`, preserving manual links unless `links` explicitly passed)
  * - `delete_facts`: `[ "fact:..." ]`
  * - `add_links`: `[ { fact_id, repo, target_id, relation, origin?: "manual" } ]`
  * - `mark_fresh`: `[ "file:...", "sym:...", "fact:..." ]`
  */
 export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } = {}) {
   const index = structuredClone(existingIndex);
+  const taxonomy = getTaxonomyFromIndex(index);
   const errors = [];
 
   const fileMap = new Map((index.files || []).map((f) => [f.id, f]));
@@ -456,15 +537,52 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
     sym.stale = false;
   }
 
+  // 3d. File tags
+  for (const [fileId, tags] of Object.entries(patch.file_tags || {})) {
+    const file = fileMap.get(fileId);
+    if (!file) {
+      errors.push(`Unknown file ID in file_tags: '${fileId}'`);
+      continue;
+    }
+    const tagErrors = validateEntityTags(fileId, tags, taxonomy, {
+      required: Boolean(taxonomy.entity_tags?.required_on_files) && fileRequiresSummary(file),
+    });
+    if (tagErrors.length > 0) {
+      errors.push(...tagErrors);
+      continue;
+    }
+    file.tags = uniqueSorted(tags);
+    file.stale = false;
+  }
+
+  // 3e. Symbol tags
+  for (const [symId, tags] of Object.entries(patch.symbol_tags || {})) {
+    const sym = symbolMap.get(symId);
+    if (!sym) {
+      errors.push(`Unknown symbol ID in symbol_tags: '${symId}'`);
+      continue;
+    }
+    const tagErrors = validateEntityTags(symId, tags, taxonomy, {
+      required: Boolean(taxonomy.entity_tags?.required_on_symbols),
+    });
+    if (tagErrors.length > 0) {
+      errors.push(...tagErrors);
+      continue;
+    }
+    sym.tags = uniqueSorted(tags);
+    sym.stale = false;
+  }
+
   // 4. Upsert facts
   for (const incoming of patch.facts || []) {
     if (!incoming || typeof incoming !== 'object') {
       errors.push('Invalid entry in patch.facts: expected object.');
       continue;
     }
-    if (!FACT_ID_REGEX.test(incoming.id || '')) {
+    if (!isValidFactIdForTaxonomy(incoming.id, taxonomy)) {
+      const allowedCats = getFactCategoryNames(taxonomy).join(', ');
       errors.push(
-        `Invalid fact ID '${incoming.id}'. Must match 'fact:<category>:<kebab-slug>'.`
+        `Invalid fact ID '${incoming.id}'. Must match 'fact:<category>:<kebab-slug>' with configured category (${allowedCats}).`
       );
       continue;
     }
@@ -487,10 +605,20 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
       continue;
     }
 
-    const dataErrors = validateFactDataByCategory(incoming.id, category, incoming.data);
+    const dataErrors = validateFactDataByCategory(incoming.id, category, incoming.data, taxonomy);
     if (dataErrors.length > 0) {
       errors.push(...dataErrors);
       continue;
+    }
+
+    if (incoming.tags !== undefined) {
+      const factTagErrors = validateEntityTags(incoming.id, incoming.tags, taxonomy, {
+        required: false,
+      });
+      if (factTagErrors.length > 0) {
+        errors.push(...factTagErrors);
+        continue;
+      }
     }
 
     if (!Array.isArray(incoming.sources) || incoming.sources.length === 0) {
@@ -572,10 +700,13 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
     const existing = factMap.get(incoming.id);
     const preservedLinks = existing ? existing.links || [] : [];
     const mergedLinks = incoming.links !== undefined ? incoming.links : preservedLinks;
+    const mergedTags =
+      incoming.tags !== undefined ? uniqueSorted(incoming.tags) : existing?.tags || [];
 
     const nextFact = {
       id: incoming.id,
       category,
+      tags: mergedTags,
       statement: incoming.statement,
       data: incoming.data,
       links: mergedLinks,
@@ -719,7 +850,10 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
   return { ok: true, errors: [], index: canonicalizeIndex(index) };
 }
 
-export function validateIndex(index, { strict = false } = {}) {
+export function validateIndex(
+  index,
+  { strict = false, configPath = null, repoRoot = null } = {}
+) {
   const errors = [];
   const warnings = [];
 
@@ -729,6 +863,18 @@ export function validateIndex(index, { strict = false } = {}) {
 
   if (index.version !== INDEX_VERSION) {
     errors.push(`Expected index.version '${INDEX_VERSION}', got '${index.version}'.`);
+  }
+
+  errors.push(...validateResolvedTaxonomy(index.taxonomy));
+  const taxonomy = getTaxonomyFromIndex(index);
+
+  if (configPath) {
+    const expectedTaxonomy = resolveTaxonomy(repoRoot || process.cwd(), configPath, null);
+    if (expectedTaxonomy.hash !== index.taxonomy?.hash) {
+      errors.push(
+        `Index taxonomy hash (${index.taxonomy?.hash || 'missing'}) does not match config '${configPath}' (${expectedTaxonomy.hash}). Run 'sync --config' to update.`
+      );
+    }
   }
 
   if (!index.repo?.id || !index.repo?.name) {
@@ -746,6 +892,9 @@ export function validateIndex(index, { strict = false } = {}) {
     fileMap.set(file.id, file);
     if (file.details !== null && file.details !== undefined) {
       errors.push(...validateFileDetails(file, file.details));
+    }
+    if (file.tags !== undefined) {
+      errors.push(...validateEntityTags(file.id, file.tags, taxonomy, { required: false }));
     }
     if (strict && file.stale) {
       errors.push(`Stale file in strict mode: '${file.id}'.`);
@@ -783,6 +932,9 @@ export function validateIndex(index, { strict = false } = {}) {
     if (sym.details !== null && sym.details !== undefined) {
       errors.push(...validateSymbolDetails(sym, sym.details));
     }
+    if (sym.tags !== undefined) {
+      errors.push(...validateEntityTags(sym.id, sym.tags, taxonomy, { required: false }));
+    }
 
     if (strict && sym.stale) {
       errors.push(`Stale symbol in strict mode: '${sym.id}'.`);
@@ -791,25 +943,29 @@ export function validateIndex(index, { strict = false } = {}) {
 
   const factIds = new Set();
   for (const fact of index.facts || []) {
-    if (!FACT_ID_REGEX.test(fact.id || '')) {
-      errors.push(`Invalid fact ID '${fact.id}'.`);
+    if (!isValidFactIdForTaxonomy(fact.id, taxonomy)) {
+      errors.push(`Invalid fact ID '${fact.id}' for active taxonomy.`);
     }
     if (factIds.has(fact.id)) {
       errors.push(`Duplicate fact ID '${fact.id}'.`);
     }
     factIds.add(fact.id);
 
-    if (!FACT_CATEGORIES.includes(fact.category)) {
-      errors.push(`${fact.id}: invalid category '${fact.category}'.`);
+    if (!Object.prototype.hasOwnProperty.call(taxonomy.fact_categories || {}, fact.category)) {
+      errors.push(`${fact.id}: invalid category '${fact.category}' for active taxonomy.`);
     } else if (fact.id && fact.id.split(':')[1] !== fact.category) {
       errors.push(`${fact.id}: category '${fact.category}' does not match ID prefix.`);
+    }
+
+    if (fact.tags !== undefined) {
+      errors.push(...validateEntityTags(fact.id, fact.tags, taxonomy, { required: false }));
     }
 
     if (typeof fact.statement !== 'string' || !fact.statement.trim()) {
       errors.push(`${fact.id}: non-empty statement is required.`);
     }
 
-    errors.push(...validateFactDataByCategory(fact.id, fact.category, fact.data));
+    errors.push(...validateFactDataByCategory(fact.id, fact.category, fact.data, taxonomy));
 
     if (!Array.isArray(fact.sources) || fact.sources.length === 0) {
       errors.push(`${fact.id}: at least one source entry is required.`);
@@ -871,7 +1027,7 @@ export function validateIndex(index, { strict = false } = {}) {
   }
 
   if (strict) {
-    if ((index.facts || []).length === 0) {
+    if ((index.files || []).length > 0 && (index.facts || []).length === 0) {
       errors.push('Strict validation failed: facts[] is empty.');
     }
 
@@ -923,23 +1079,53 @@ export function validateIndex(index, { strict = false } = {}) {
       );
     }
 
+    if (gaps.untaggedFiles.length > 0) {
+      const sample = gaps.untaggedFiles
+        .slice(0, 12)
+        .map((f) => f.id)
+        .join(', ');
+      errors.push(
+        `Strict completeness gate: ${gaps.untaggedFiles.length} code/config file(s) are missing valid tags (${sample}${gaps.untaggedFiles.length > 12 ? ', ...' : ''}).`
+      );
+    }
+
+    if (gaps.untaggedSymbols.length > 0) {
+      const sample = gaps.untaggedSymbols
+        .slice(0, 12)
+        .map((s) => s.id)
+        .join(', ');
+      errors.push(
+        `Strict completeness gate: ${gaps.untaggedSymbols.length} symbol(s) are missing valid tags (${sample}${gaps.untaggedSymbols.length > 12 ? ', ...' : ''}).`
+      );
+    }
+
     if (gaps.uncoveredEnvKeys.length > 0) {
       const sample = gaps.uncoveredEnvKeys
         .slice(0, 12)
         .map((e) => `${e.key} (${e.files[0]})`)
         .join(', ');
       errors.push(
-        `Strict completeness gate: ${gaps.uncoveredEnvKeys.length} process.env key(s) lack a 'config' fact in facts[] (${sample}${gaps.uncoveredEnvKeys.length > 12 ? ', ...' : ''}).`
+        `Strict completeness gate: ${gaps.uncoveredEnvKeys.length} process.env key(s) lack a covering fact in facts[] (${sample}${gaps.uncoveredEnvKeys.length > 12 ? ', ...' : ''}).`
       );
     }
 
-    if (gaps.uncoveredDirectories.length > 0) {
-      const sample = gaps.uncoveredDirectories
+    if (gaps.uncoveredScripts.length > 0) {
+      const sample = gaps.uncoveredScripts
         .slice(0, 12)
-        .map((d) => `${d.directory} (${d.code_files} files)`)
+        .map((s) => s.script)
         .join(', ');
       errors.push(
-        `Strict completeness gate: ${gaps.uncoveredDirectories.length} source directory/module(s) have 0 facts in facts[] (${sample}${gaps.uncoveredDirectories.length > 12 ? ', ...' : ''}).`
+        `Strict completeness gate: ${gaps.uncoveredScripts.length} package.json script(s) lack a covering fact in facts[] (${sample}${gaps.uncoveredScripts.length > 12 ? ', ...' : ''}).`
+      );
+    }
+
+    if (gaps.uncoveredSchemaFiles.length > 0) {
+      const sample = gaps.uncoveredSchemaFiles
+        .slice(0, 12)
+        .map((f) => f.id)
+        .join(', ');
+      errors.push(
+        `Strict completeness gate: ${gaps.uncoveredSchemaFiles.length} schema file(s) lack a covering fact in facts[] (${sample}${gaps.uncoveredSchemaFiles.length > 12 ? ', ...' : ''}).`
       );
     }
   }

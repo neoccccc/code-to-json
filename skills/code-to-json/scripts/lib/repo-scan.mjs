@@ -11,9 +11,11 @@ import {
   uniqueSorted,
 } from './canonical.mjs';
 import { getAstDialectForPath, parseCodeFile } from './js-ast.mjs';
+import { diffTaxonomies, getTaxonomyFromIndex, resolveTaxonomy } from './taxonomy.mjs';
 
 const IGNORED_DIRS = new Set([
   '.git',
+  '.fact-index',
   'node_modules',
   '.fact_work',
   '.lavish',
@@ -69,6 +71,10 @@ const EXT_LANGUAGE_MAP = new Map([
   ['.toml', 'toml'],
   ['.html', 'html'],
   ['.css', 'css'],
+  ['.prisma', 'prisma'],
+  ['.graphql', 'graphql'],
+  ['.gql', 'graphql'],
+  ['.proto', 'protobuf'],
 ]);
 
 function runGit(repoRoot, args) {
@@ -140,7 +146,7 @@ function shouldSkipPath(posixRelPath, excludedRelPath) {
     if (posixRelPath.startsWith(prefix)) return true;
   }
   const base = path.posix.basename(posixRelPath);
-  if (IGNORED_FILES.has(base) || base === 'fact_index.json') return true;
+  if (IGNORED_FILES.has(base) || base === 'fact_index.json' || base === 'fact-taxonomy.json') return true;
   const parts = posixRelPath.split('/');
   for (let i = 0; i < parts.length - 1; i += 1) {
     if (IGNORED_DIRS.has(parts[i])) return true;
@@ -619,8 +625,12 @@ function getSnapshotAndRepoHeader(repoRoot, relFiles, repoIdOverride = null) {
   };
 }
 
-export async function scanRepository(repoRoot, { outPath = null, repoId = null } = {}) {
+export async function scanRepository(
+  repoRoot,
+  { outPath = null, repoId = null, configPath = null } = {}
+) {
   const absRoot = path.resolve(repoRoot);
+  const taxonomy = resolveTaxonomy(absRoot, configPath, null);
   const excludedRelPath =
     outPath && path.resolve(outPath).startsWith(`${absRoot}${path.sep}`)
       ? toPosixPath(path.relative(absRoot, path.resolve(outPath)))
@@ -671,6 +681,7 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
         imports: resolvedImports,
         exports: parsed.exports,
         env_keys: parsed.env_keys,
+        tags: [],
         summary: null,
         details: null,
         stale: false,
@@ -685,6 +696,7 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
         imports: [],
         exports: [],
         env_keys: [],
+        tags: [],
         summary: null,
         details: null,
         stale: false,
@@ -718,6 +730,7 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
         throws: sym.throws || [],
         env_keys: sym.env_keys || [],
         branches: sym.branches ?? 0,
+        tags: [],
         summary: null,
         details: null,
         stale: false,
@@ -728,6 +741,7 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
   return canonicalizeIndex({
     version: INDEX_VERSION,
     snapshot,
+    taxonomy,
     repo: {
       ...repoMeta,
       languages: [...languagesSet],
@@ -747,11 +761,22 @@ export async function scanRepository(repoRoot, { outPath = null, repoId = null }
  * - Propagates `stale: true` + `stale_reason` onto `facts[]` whose `sources[]` touch modified/deleted files or symbols
  * - Preserves existing `resolved_repo` on unchanged dependencies and all `links[]` on surviving facts
  */
-export async function syncRepository(repoRoot, existingIndex, { outPath = null } = {}) {
+export async function syncRepository(
+  repoRoot,
+  existingIndex,
+  { outPath = null, configPath = null } = {}
+) {
+  const absRoot = path.resolve(repoRoot);
+  const oldTaxonomy = getTaxonomyFromIndex(existingIndex);
+  const nextTaxonomy = resolveTaxonomy(absRoot, configPath, oldTaxonomy);
+  const taxDiff = diffTaxonomies(oldTaxonomy, nextTaxonomy);
+
   const fresh = await scanRepository(repoRoot, {
     outPath,
     repoId: existingIndex.repo?.id || null,
+    configPath,
   });
+  fresh.taxonomy = nextTaxonomy;
 
   // Preserve resolved_repo on dependencies that still exist
   const oldDepResolved = new Map();
@@ -788,10 +813,12 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
     const prevSamePath = oldFileByPath.get(file.path);
     if (prevSamePath) {
       if (prevSamePath.sha256 === file.sha256) {
+        file.tags = [...(prevSamePath.tags || [])];
         file.summary = prevSamePath.summary;
         file.details = prevSamePath.details ? structuredClone(prevSamePath.details) : null;
         file.stale = Boolean(prevSamePath.stale);
       } else {
+        file.tags = [...(prevSamePath.tags || [])];
         file.summary = prevSamePath.summary;
         file.details = prevSamePath.details ? structuredClone(prevSamePath.details) : null;
         file.stale = true;
@@ -801,12 +828,14 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
       const renameCandidates = removedOldBySha.get(file.sha256);
       if (renameCandidates && renameCandidates.length > 0) {
         const matchedOld = renameCandidates.shift();
+        file.tags = [...(matchedOld.tags || [])];
         file.summary = matchedOld.summary;
         file.details = matchedOld.details ? structuredClone(matchedOld.details) : null;
         file.stale = Boolean(matchedOld.stale);
         renameOldIdToNewId.set(matchedOld.id, file.id);
         renamedFiles.push({ from: matchedOld.id, to: file.id });
       } else {
+        file.tags = [];
         file.details = null;
         file.stale = true;
         addedFiles.push(file.id);
@@ -863,6 +892,7 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
     if (exactCodeMatch) {
       consumedOldIds.add(exactCodeMatch.id);
       matchedFreshIds.add(sym.id);
+      sym.tags = [...(exactCodeMatch.tags || [])];
       sym.summary = exactCodeMatch.summary;
       sym.details = exactCodeMatch.details ? structuredClone(exactCodeMatch.details) : null;
       sym.stale = Boolean(exactCodeMatch.stale);
@@ -900,6 +930,7 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
       );
     if (modifiedMatch) {
       consumedOldIds.add(modifiedMatch.id);
+      sym.tags = [...(modifiedMatch.tags || [])];
       sym.summary = modifiedMatch.summary;
       sym.details = modifiedMatch.details ? structuredClone(modifiedMatch.details) : null;
       sym.stale = true;
@@ -921,6 +952,7 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
     }
 
     // 3. Brand new symbol
+    sym.tags = [];
     sym.details = null;
     sym.stale = true;
     addedSymbols.push(sym.id);
@@ -1013,10 +1045,26 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
     if (file.details) {
       file.details = migrateRenamedIdsInValue(file.details);
     }
+    if (
+      nextTaxonomy.entity_tags.mode === 'strict' &&
+      (file.tags || []).some(
+        (t) => !Object.prototype.hasOwnProperty.call(nextTaxonomy.entity_tags.values, t)
+      )
+    ) {
+      file.stale = true;
+    }
   }
   for (const sym of fresh.symbols) {
     if (sym.details) {
       sym.details = migrateRenamedIdsInValue(sym.details);
+    }
+    if (
+      nextTaxonomy.entity_tags.mode === 'strict' &&
+      (sym.tags || []).some(
+        (t) => !Object.prototype.hasOwnProperty.call(nextTaxonomy.entity_tags.values, t)
+      )
+    ) {
+      sym.stale = true;
     }
   }
 
@@ -1079,6 +1127,20 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
     }
     for (const sId of embedded.symbols) {
       checkSymbolImpact(sId);
+    }
+
+    if (!Object.prototype.hasOwnProperty.call(nextTaxonomy.fact_categories, fact.category)) {
+      reasons.push(`taxonomy_category_removed:${fact.category}`);
+    } else if (taxDiff.changed_categories.includes(fact.category)) {
+      reasons.push(`taxonomy_category_changed:${fact.category}`);
+    }
+    if (
+      nextTaxonomy.entity_tags.mode === 'strict' &&
+      (fact.tags || []).some(
+        (t) => !Object.prototype.hasOwnProperty.call(nextTaxonomy.entity_tags.values, t)
+      )
+    ) {
+      reasons.push('taxonomy_tags_invalid');
     }
 
     if (reasons.length > 0) {
@@ -1146,6 +1208,8 @@ export async function syncRepository(repoRoot, existingIndex, { outPath = null }
       shifted_unchanged_symbols: shiftedUnchangedSymbols.sort(),
       deleted_symbols: deletedSymbols.sort(),
       stale_facts: staleFacts.sort(),
+      taxonomy_changed: taxDiff.changed,
+      taxonomy_diff: taxDiff,
     },
   };
 }

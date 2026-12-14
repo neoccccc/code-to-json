@@ -1,8 +1,9 @@
-# `fact_index.json` Schema, ID Grammar, and `data` Rules (v0.2)
+# `fact_index.json` Schema, ID Grammar, and Dynamic Taxonomy Rules (v0.3)
 
-This reference defines the canonical format of `fact_index.json` (`version: "0.2"`), deterministic ID rules, structured `details` schemas, AST-backed validation rules, and required `data` structures for `facts[]`.
+This reference defines the canonical format of `fact_index.json` (`version: "0.3"`), deterministic ID rules, configurable taxonomy (`fact-taxonomy.json` / `--config`), structured `details` schemas, AST-backed validation rules, and required `data` structures for `facts[]`.
 
-Formal JSON Schema: [fact_index.schema.json](./fact_index.schema.json).
+* Formal Index JSON Schema: [fact_index.schema.json](./fact_index.schema.json)
+* Formal Taxonomy Config Schema: [taxonomy.schema.json](./taxonomy.schema.json)
 
 ---
 
@@ -15,7 +16,7 @@ Every entity uses a deterministic, human-readable ID so agents and scripts know 
 | **Repo** | `<org>/<repo>` (from git remote) or `<dir-name>` | `acme/order-service`, `code-to-json` | `fact-cli scan` |
 | **File** | `file:<posix-rel-path>` | `file:src/index.js`, `file:package.json` | `fact-cli scan` |
 | **Symbol** | `sym:<posix-rel-path>#<qualified-name>:<kind>` (`@<n>` only on same-scope overload collisions) | `sym:src/orders.js#createOrder:function`<br>`sym:src/store.js#OrderStore.save:method`<br>`sym:src/config.js#DEFAULT_TIMEOUT:constant` | `fact-cli scan` (`web-tree-sitter`) |
-| **Fact** | `fact:<category>:<kebab-slug>` | `fact:interface:provider-doc-workflow`<br>`fact:config:env-port`<br>`fact:flow:order-creation` | Agent (validated by `fact-cli patch`) |
+| **Fact** | `fact:<category>:<kebab-slug>` | `fact:interface:provider-doc-workflow`<br>`fact:config:env-port`<br>`fact:flow:order-creation` | Agent (validated against active `taxonomy.fact_categories` by `fact-cli patch`) |
 
 ### Cross-Repo Global Addressing
 Inside a single repository's `fact_index.json`, IDs stay local (`sym:src/a.js#run:function`). Across repositories, any entity is uniquely addressed as `<repo.id>::<local_id>` (or `{ "repo": "<repo.id>", "target_id": "<local_id>" }` inside `fact.links[]`).
@@ -24,23 +25,24 @@ Inside a single repository's `fact_index.json`, IDs stay local (`sym:src/a.js#ru
 
 ## 2. Top-Level Sections
 
-1. **`version`** — Schema version string (`"0.2"`).
+1. **`version`** — Schema version string (`"0.3"`).
 2. **`snapshot`** — `commit` (git HEAD SHA or `null`), `dirty` (`boolean`), `generated_at` (ISO-8601).
-3. **`repo`** — `id`, `name`, `languages`, `packages` (published/workspace packages in this repo), `dependencies` (external & sibling-repo dependencies, with `resolved_repo` filled by `fact-cli link`), and `scripts` (from `package.json`).
-4. **`files[]`** — Deterministic file inventory sorted by `id`, including `sha256`, `language`, `lines`, `imports` (with `resolved_file` for internal JS/TS imports), `exports`, `env_keys` (`process.env.<KEY>` accesses extracted from AST), `summary` (1–2 sentence overview), `details` (structured supporting specification object or `null`), and `stale`.
-5. **`symbols[]`** — Exhaustive public + internal/private symbol table sorted by `id`, including:
+3. **`taxonomy`** — Resolved taxonomy snapshot embedded at `scan`/`sync` time (`version`, `source`, `hash`, `fact_categories`, `entity_tags`) so `todo`, `patch`, `validate`, `status`, `link`, and `query` automatically enforce the exact configured rules.
+4. **`repo`** — `id`, `name`, `languages`, `packages` (published/workspace packages in this repo), `dependencies` (external & sibling-repo dependencies, with `resolved_repo` filled by `fact-cli link`), and `scripts` (from `package.json`).
+5. **`files[]`** — Deterministic file inventory sorted by `id`, including `sha256`, `language`, `lines`, `imports` (with `resolved_file` for internal JS/TS imports), `exports`, `env_keys` (`process.env.<KEY>` accesses extracted from AST), `tags` (`string[]` from `taxonomy.entity_tags`), `summary` (1–2 sentence overview), `details` (structured supporting specification object or `null`), and `stale`.
+6. **`symbols[]`** — Exhaustive public + internal/private symbol table sorted by `id`, including:
    * `exported`, `lines: [start, end]`, `hash` (whitespace-normalized span SHA-256 for shift-tolerant PR updates), `signature`
    * Deterministic AST metadata: `params` (`[{ name, type, default, optional, rest }]`), `return_type` (`string | null`), `async` (`boolean`), `generator` (`boolean`), `throws` (`string[]`), `env_keys` (`string[]`), and `branches` (`integer >= 0`)
    * `value` (literal value for constants when primitive), `docstring` (verbatim leading comment)
    * `calls` (resolved `sym:` IDs or external callee expressions), `refs` (resolved `sym:` IDs of imported/top-level constants, variables, functions, and base classes referenced inside the symbol's AST)
-   * `summary` (1–2 sentence overview), `details` (structured supporting specification object or `null`), and `stale`
-6. **`facts[]`** — Concrete, source-anchored codebase truths sorted by `id`.
+   * `tags` (`string[]` from `taxonomy.entity_tags`), `summary` (1–2 sentence overview), `details` (structured supporting specification object or `null`), and `stale`
+7. **`facts[]`** — Concrete, source-anchored cross-cutting truths sorted by `id`, each carrying `id`, `category`, `tags`, `statement`, `data`, `links`, `sources`, `stale`, and `stale_reason`.
 
 ---
 
 ## 3. Structured `file.details` & `symbol.details` Schemas and Strict Validation
 
-Both `summary` and `details` are required for 100% of code/config files (all languages except `markdown` and `other`) and 100% of symbols across all kinds (no primitive-value exemption).
+Both `summary`, `details`, and `tags` (when `required_on_files` / `required_on_symbols` are enabled) are required for 100% of code/config files (all languages except `markdown` and `other`) and 100% of symbols across all kinds (no primitive-value exemption).
 
 ### `files[].details`
 * **Required**: `role` (non-empty `string`), `responsibilities` (non-empty `string[]`).
@@ -54,27 +56,33 @@ Allowed keys: `purpose`, `behavior`, `inputs`, `outputs`, `side_effects`, `error
 | **`function`**, **`method`**, **`constructor`** | `behavior` (`string[]`), `side_effects` (`string[]`), `errors` (`string[]`); plus `outputs` (`string`, required for `function`/`method`) and `inputs` (`object`, required if `params.length > 0`) | `purpose`, `edge_cases`, `invariants` | `behavior.length >= 2` if `line_count >= 15` or AST `branches >= 2`; `inputs` must define a non-empty string for every AST `params[].name`; `errors` must be non-empty if AST `throws.length > 0` (use `[]` if none; `side_effects: []` if pure). |
 | **`interface`**, **`type`**, **`enum`** | `purpose` (`string`), plus non-empty `fields` (`object`) **or** non-empty `invariants` (`string[]`) | `edge_cases`, `fields`, `invariants` | `fields` maps member/field names to non-empty descriptions; at least one of `fields` or `invariants` must be non-empty. |
 | **`class`** | `purpose` (`string`), `state` (`string[]`) | `fields`, `invariants`, `side_effects`, `edge_cases` | `state` must be a `string[]` (use `[]` if stateless). |
-| **`constant`**, **`variable`**, **`property`**, **`namespace`** | `purpose` (`string`) | `fields`, `invariants`, `edge_cases`, `side_effects` | All symbols require both `summary` and `details.purpose` (no exemption for primitive literals). |
+| **`constant`**, **`variable`**, **`property`**, **`namespace`** | `purpose` (`string`) | `fields`, `invariants`, `edge_cases`, `side_effects` | All symbols require `summary`, `details.purpose`, and `tags` (no exemption for primitive literals). |
 
 * **Symbol `env_keys` coverage (all kinds):** Whenever AST `sym.env_keys` is non-empty, every key in `sym.env_keys` must be documented within `sym.details`.
 
 ---
 
-## 4. The 8 Flat Categories & Mandatory `data` Shapes
+## 4. Dynamic Taxonomy (`fact-taxonomy.json`) & Built-in Scoped 5 Defaults
 
-Every `fact` **must** include:
-* Non-empty `data` containing **concrete, verbatim values pulled from the cited `sources`** (never subjective ratings or empty `{}`).
-* Non-empty `sources`: `[{ "file": "file:...", "symbol": "sym:..." | null, "lines": [start, end] }]`.
+`fact-cli scan` and `fact-cli sync` resolve the active taxonomy from:
+1. `--config <file>`, or
+2. auto-discovered `<repo_root>/fact-taxonomy.json` or `<repo_root>/.fact-index/taxonomy.json`, or
+3. existing `index.taxonomy` (on `sync`), or
+4. built-in defaults (`Scoped 5` categories + `8` entity tags).
 
-Use these generic, framework-agnostic `data` keys per category:
+### Default `fact_categories` (Scoped 5)
+Every `fact` **must** include non-empty `data` containing concrete, verbatim values pulled from `sources`, plus non-empty `sources`: `[{ "file": "file:...", "symbol": "sym:..." | null, "lines": [start, end] }]`.
 
-| `category` | Required `data` Keys | Optional `data` Keys | What Concrete Values Go Inside |
-| :--- | :--- | :--- | :--- |
-| **`overview`** | `entrypoints` (`string[]`) | `runtime`, `module_system`, `values` | Repo entrypoint `file:`/`sym:` IDs and concrete runtime/engine constraints |
-| **`architecture`** | `targets` (`string[]`) | `boundaries`, `values` | Concrete directory paths, `file:` IDs, or `sym:` IDs forming structural boundaries |
-| **`interface`** | `role` (`"provider"` \| `"consumer"`), `channel` (`string`), `identifiers` (`string[]`, min 1) | `inputs`, `outputs`, `callback_identifiers`, `values` | Verbatim route paths, construct IDs, topic/queue names, CLI commands, exported API names, input/output field names, literal settings |
-| **`data`** | `name` (`string`), `fields` (`array` \| `object`) | `format`, `values` | Payload, table, state, or file schema name and concrete field/property names |
-| **`flow`** | `trigger` (`string`), `steps` (`string[]`, min 1) | `outputs`, `values` | Concrete trigger identifier and ordered sequence of `sym:` / `fact:` IDs executed |
-| **`config`** | `keys` (`string[]`, min 1) | `defaults`, `required`, `values` | Exact env var names (`process.env.X`) or config object keys and literal default values |
-| **`operations`** | `commands` (`object` \| `string[]`) | `files`, `values` | Exact runnable CLI/build/test/deploy commands and config paths |
-| **`constraint`** | `targets` (`string[]`), `values` (`object`, min 1) | `enforced_by` | Concrete `sym:` / `file:` targets and literal limits, invariants, or validation rules |
+| `category` | Required `data` Keys | Optional `data` Keys | `linkable` | `require_coverage` | What Concrete Values Go Inside |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`interface`** | `role` (`enum:provider\|consumer`), `channel` (`string`), `identifiers` (`string[]`) | `inputs`, `outputs`, `callback_identifiers`, `values` | `true` | `[]` | Verbatim route paths, construct IDs, topic/queue names, CLI commands, exported API names, input/output field names |
+| **`flow`** | `trigger` (`string`), `steps` (`string[]`) | `outputs`, `values` | `false` | `[]` | Concrete trigger identifier and ordered sequence of `sym:` / `fact:` IDs executed |
+| **`config`** | `keys` (`string[]`) | `defaults`, `required`, `values` | `false` | `["env_keys"]` | Exact env var names (`process.env.X`) or config keys and literal default values |
+| **`operations`** | `commands` (`object\|string[]`) | `files`, `values` | `false` | `["scripts"]` | Exact runnable CLI/npm scripts, build/test/deploy/CI commands, and config paths |
+| **`data`** | `name` (`string`), `fields` (`object\|array`) | `format`, `values` | `false` | `["schema_files"]` | Persistent stores and non-JS/external schemas (`.sql`, `.prisma`, `.graphql`, `.proto`, `*.schema.json`; do not duplicate TS interfaces/types already detailed in `symbols[]`) |
+
+### Default `entity_tags` (`mode: "strict"`, required on files & symbols)
+`config`, `data`, `domain`, `interface`, `operations`, `security`, `state`, `utility`.
+
+### Customizing `fact-taxonomy.json`
+Users can set `"extends_defaults": true` (default) to add custom categories (e.g. `"security"`, `"compliance"`), disable defaults with `null` (`"data": null`), customize `require_coverage` (`"env_keys"`, `"scripts"`, `"schema_files"`), mark a custom category `"linkable": true`, or add/replace `entity_tags` (`"mode": "strict" | "open"`). `todo` prints the resolved `taxonomy` so the agent dynamically follows whatever categories and tags are configured.

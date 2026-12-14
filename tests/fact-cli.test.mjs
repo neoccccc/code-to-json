@@ -153,8 +153,8 @@ test('patch and validate enforce non-empty concrete data and valid source bounds
   const badEmptyData = applyPatch(baseIndex, {
     facts: [
       {
-        id: 'fact:overview:app-entry',
-        category: 'overview',
+        id: 'fact:interface:app-entry',
+        category: 'interface',
         statement: 'App starts at src/app.js.',
         data: {},
         sources: [{ file: 'file:src/app.js', symbol: 'sym:src/app.js#start:function', lines: [1, 3] }],
@@ -179,7 +179,7 @@ test('patch and validate enforce non-empty concrete data and valid source bounds
   assert.equal(badInterface.ok, false);
   assert.ok(badInterface.errors.some((e) => e.includes('fact.data.role')));
 
-  // 3. Accept valid concrete patch and pass strict validation
+  // 3. Accept valid concrete patch (with file_tags & symbol_tags) and pass strict validation
   const goodPatch = applyPatch(baseIndex, {
     file_summaries: { 'file:src/app.js': 'Application entrypoint module.' },
     file_details: {
@@ -187,6 +187,9 @@ test('patch and validate enforce non-empty concrete data and valid source bounds
         role: 'Application entrypoint module.',
         responsibilities: ['Exports the start() application entrypoint.'],
       },
+    },
+    file_tags: {
+      'file:src/app.js': ['interface'],
     },
     symbol_summaries: { 'sym:src/app.js#start:function': 'Returns constant startup value 42.' },
     symbol_details: {
@@ -198,19 +201,25 @@ test('patch and validate enforce non-empty concrete data and valid source bounds
         errors: [],
       },
     },
+    symbol_tags: {
+      'sym:src/app.js#start:function': ['interface'],
+    },
     facts: [
       {
-        id: 'fact:overview:app-entry',
-        category: 'overview',
-        statement: 'Application enters via start() in src/app.js.',
+        id: 'fact:interface:app-entry',
+        category: 'interface',
+        tags: ['interface'],
+        statement: 'Application exposes start() in src/app.js.',
         data: {
-          entrypoints: ['file:src/app.js', 'sym:src/app.js#start:function'],
+          role: 'provider',
+          channel: 'ModuleExport',
+          identifiers: ['start'],
         },
         sources: [{ file: 'file:src/app.js', symbol: 'sym:src/app.js#start:function', lines: [1, 3] }],
       },
     ],
   });
-  assert.equal(goodPatch.ok, true);
+  assert.equal(goodPatch.ok, true, JSON.stringify(goodPatch.errors));
 
   const strictCheck = validateIndex(goodPatch.index, { strict: true });
   assert.equal(strictCheck.ok, true, JSON.stringify(strictCheck.errors));
@@ -241,31 +250,40 @@ export function secondStep(y) {
       'file:src/service.js': 'Core step functions.',
       'file:src/util.js': 'ID formatting utility.',
     },
+    file_tags: {
+      'file:src/service.js': ['domain'],
+      'file:src/util.js': ['utility'],
+    },
     symbol_summaries: {
       'sym:src/service.js#firstStep:function': 'Increments x by 1.',
       'sym:src/service.js#secondStep:function': 'Multiplies y by 10.',
       'sym:src/util.js#formatId:function': 'Trims ID string.',
     },
+    symbol_tags: {
+      'sym:src/service.js#firstStep:function': ['domain'],
+      'sym:src/service.js#secondStep:function': ['domain'],
+      'sym:src/util.js#formatId:function': ['utility'],
+    },
     facts: [
       {
-        id: 'fact:constraint:first-step-increment',
-        category: 'constraint',
+        id: 'fact:flow:first-step-increment',
+        category: 'flow',
         statement: 'firstStep increments input by 1.',
-        data: { targets: ['sym:src/service.js#firstStep:function'], values: { increment: 1 } },
+        data: { trigger: 'firstStep', steps: ['sym:src/service.js#firstStep:function'], values: { increment: 1 } },
         sources: [{ file: 'file:src/service.js', symbol: 'sym:src/service.js#firstStep:function', lines: [1, 3] }],
       },
       {
-        id: 'fact:constraint:second-step-multiplier',
-        category: 'constraint',
+        id: 'fact:flow:second-step-multiplier',
+        category: 'flow',
         statement: 'secondStep multiplies input by 10.',
-        data: { targets: ['sym:src/service.js#secondStep:function'], values: { multiplier: 10 } },
+        data: { trigger: 'secondStep', steps: ['sym:src/service.js#secondStep:function'], values: { multiplier: 10 } },
         sources: [{ file: 'file:src/service.js', symbol: 'sym:src/service.js#secondStep:function', lines: [5, 7] }],
       },
       {
-        id: 'fact:architecture:id-formatter',
-        category: 'architecture',
-        statement: 'Formatting lives in util module.',
-        data: { targets: ['file:src/util.js'] },
+        id: 'fact:interface:id-formatter',
+        category: 'interface',
+        statement: 'Formatting helper exposed from util module.',
+        data: { role: 'provider', channel: 'Helper', identifiers: ['formatId'], values: { target: 'file:src/util.js' } },
         sources: [{ file: 'file:src/util.js', symbol: 'sym:src/util.js#formatId:function', lines: [1, 3] }],
       },
     ],
@@ -310,21 +328,23 @@ export function secondStep(y) {
   assert.deepEqual(secondSym.lines, [12, 14]);
   assert.equal(secondSym.stale, false);
   assert.equal(secondSym.summary, 'Multiplies y by 10.');
+  assert.deepEqual(secondSym.tags, ['domain']);
 
-  // Renamed file symbol kept its summary and is NOT stale!
+  // Renamed file symbol kept its summary/tags and is NOT stale!
   const renamedSym = symMap.get('sym:src/helpers/id-util.js#formatId:function');
   assert.ok(renamedSym);
   assert.equal(renamedSym.stale, false);
   assert.equal(renamedSym.summary, 'Trims ID string.');
+  assert.deepEqual(renamedSym.tags, ['utility']);
 
-  // Only `fact:constraint:first-step-increment` became stale; `second-step-multiplier` updated lines [12, 14] & stayed fresh!
-  assert.deepEqual(report.stale_facts, ['fact:constraint:first-step-increment']);
+  // Only `fact:flow:first-step-increment` became stale; `second-step-multiplier` updated lines [12, 14] & stayed fresh!
+  assert.deepEqual(report.stale_facts, ['fact:flow:first-step-increment']);
   const factMap = new Map(synced.facts.map((f) => [f.id, f]));
-  const secondFact = factMap.get('fact:constraint:second-step-multiplier');
+  const secondFact = factMap.get('fact:flow:second-step-multiplier');
   assert.equal(secondFact.stale, false);
   assert.deepEqual(secondFact.sources[0].lines, [12, 14]);
 
-  const renamedFact = factMap.get('fact:architecture:id-formatter');
+  const renamedFact = factMap.get('fact:interface:id-formatter');
   assert.equal(renamedFact.stale, false);
   assert.equal(renamedFact.sources[0].file, 'file:src/helpers/id-util.js');
   assert.equal(renamedFact.sources[0].symbol, 'sym:src/helpers/id-util.js#formatId:function');
@@ -525,10 +545,20 @@ test('Tree-sitter AST refs + fact.data IDs cascade staleness across multi-hop co
         responsibilities: ['Validates upload payload size against MAX_BYTES.'],
       },
     },
+    file_tags: {
+      'file:src/config.js': ['config'],
+      'file:src/limits.js': ['config'],
+      'file:src/upload.js': ['interface', 'security'],
+    },
     symbol_summaries: {
       'sym:src/config.js#BASE_MB:constant': 'Base upload cap in MB.',
       'sym:src/limits.js#MAX_BYTES:constant': 'Derived byte limit.',
       'sym:src/upload.js#handleUpload:function': 'Rejects payloads above MAX_BYTES.',
+    },
+    symbol_tags: {
+      'sym:src/config.js#BASE_MB:constant': ['config'],
+      'sym:src/limits.js#MAX_BYTES:constant': ['config'],
+      'sym:src/upload.js#handleUpload:function': ['interface', 'security'],
     },
     symbol_details: {
       'sym:src/config.js#BASE_MB:constant': {
@@ -677,17 +707,17 @@ test('body-only helper change stays bounded to 1 hop while cross-repo target_has
   const enrichedA = applyPatch(scanA, {
     facts: [
       {
-        id: 'fact:architecture:mid-layer',
-        category: 'architecture',
+        id: 'fact:flow:mid-layer',
+        category: 'flow',
         statement: 'runMid formats messages via logger.',
-        data: { targets: ['sym:src/mid.js#runMid:function'] },
+        data: { trigger: 'runMid', steps: ['sym:src/mid.js#runMid:function'] },
         sources: [{ file: 'file:src/mid.js', symbol: 'sym:src/mid.js#runMid:function', lines: [2, 4] }],
       },
       {
-        id: 'fact:architecture:top-layer',
-        category: 'architecture',
+        id: 'fact:flow:top-layer',
+        category: 'flow',
         statement: 'runTop delegates to runMid.',
-        data: { targets: ['sym:src/top.js#runTop:function'] },
+        data: { trigger: 'runTop', steps: ['sym:src/top.js#runTop:function'] },
         sources: [{ file: 'file:src/top.js', symbol: 'sym:src/top.js#runTop:function', lines: [2, 4] }],
       },
       {
@@ -724,8 +754,8 @@ test('body-only helper change stays bounded to 1 hop while cross-repo target_has
     'src/logger.js': `export function logMsg(msg) {\n  return '[v2] ' + msg;\n}\n`,
   });
   const { index: syncedA } = await syncRepository(repoA, enrichedA);
-  const midFact = syncedA.facts.find((f) => f.id === 'fact:architecture:mid-layer');
-  const topFact = syncedA.facts.find((f) => f.id === 'fact:architecture:top-layer');
+  const midFact = syncedA.facts.find((f) => f.id === 'fact:flow:mid-layer');
+  const topFact = syncedA.facts.find((f) => f.id === 'fact:flow:top-layer');
   assert.equal(midFact.stale, true); // 1-hop direct caller IS flagged
   assert.equal(topFact.stale, false); // 2-hop caller is NOT spammed by internal logger body tweak!
 
@@ -781,7 +811,7 @@ test('both skills include standalone package.json and run cleanly when copied in
   assert.equal(fs.existsSync(path.join(destBootstrap, 'scripts/vendor')), false);
   assert.equal(fs.existsSync(path.join(destUpdate, 'scripts/vendor')), false);
 
-  // Verify shared CLI scripts & JSON schema stay byte-identical across both skills
+  // Verify shared CLI scripts & JSON schemas stay byte-identical across both skills
   assert.equal(
     fs.readFileSync(path.join(destBootstrap, 'scripts/fact-cli.mjs'), 'utf8'),
     fs.readFileSync(path.join(destUpdate, 'scripts/fact-cli.mjs'), 'utf8')
@@ -789,6 +819,10 @@ test('both skills include standalone package.json and run cleanly when copied in
   assert.equal(
     fs.readFileSync(path.join(destBootstrap, 'references/fact_index.schema.json'), 'utf8'),
     fs.readFileSync(path.join(destUpdate, 'references/fact_index.schema.json'), 'utf8')
+  );
+  assert.equal(
+    fs.readFileSync(path.join(destBootstrap, 'references/taxonomy.schema.json'), 'utf8'),
+    fs.readFileSync(path.join(destUpdate, 'references/taxonomy.schema.json'), 'utf8')
   );
   for (const libFile of fs.readdirSync(path.join(destBootstrap, 'scripts/lib'))) {
     assert.equal(
@@ -826,16 +860,21 @@ test('both skills include standalone package.json and run cleanly when copied in
   // 2. Patch a fact and run standalone `fact-index-update` `sync` + `validate` from `.github/skills/fact-index-update/`
   const patchPayload = JSON.stringify({
     file_summaries: { 'file:src/worker.js': 'Job worker module.' },
+    file_tags: { 'file:src/worker.js': ['domain'] },
     symbol_summaries: {
       'sym:src/worker.js#RETRIES:constant': 'Max retry count.',
       'sym:src/worker.js#runJob:function': 'Runs job with RETRIES.',
     },
+    symbol_tags: {
+      'sym:src/worker.js#RETRIES:constant': ['config'],
+      'sym:src/worker.js#runJob:function': ['domain'],
+    },
     facts: [
       {
-        id: 'fact:constraint:worker-retries',
-        category: 'constraint',
+        id: 'fact:flow:worker-retries',
+        category: 'flow',
         statement: 'runJob enforces 3 retries.',
-        data: { targets: ['sym:src/worker.js#runJob:function'], values: { retries: 3 } },
+        data: { trigger: 'runJob', steps: ['sym:src/worker.js#runJob:function'], values: { retries: 3 } },
         sources: [{ file: 'file:src/worker.js', symbol: 'sym:src/worker.js#runJob:function', lines: [2, 4] }],
       },
     ],
@@ -853,7 +892,7 @@ test('both skills include standalone package.json and run cleanly when copied in
     execFileSync('node', [copiedUpdateCli, 'sync', '--repo', targetRepo], { encoding: 'utf8' })
   );
   assert.equal(syncRes.ok, true);
-  assert.deepEqual(syncRes.report.stale_facts, ['fact:constraint:worker-retries']);
+  assert.deepEqual(syncRes.report.stale_facts, ['fact:flow:worker-retries']);
 });
 
 test('TypeScript + TSX scan extracts interfaces, types, enums, private/object helpers, tsconfig paths, NodeNext .js->.ts, and enforces strict completeness gates', async (t) => {
@@ -947,10 +986,10 @@ export function StatusBadge(props: { state: OrderState }) {
   const lazyPatch = applyPatch(index, {
     facts: [
       {
-        id: 'fact:overview:ts-entry',
-        category: 'overview',
+        id: 'fact:interface:ts-entry',
+        category: 'interface',
         statement: 'OrderHandler handles orders.',
-        data: { entrypoints: ['file:src/handlers/order.ts'] },
+        data: { role: 'provider', channel: 'OrderHandler', identifiers: ['OrderHandler.handle'] },
         sources: [{ file: 'file:src/handlers/order.ts', symbol: null, lines: [1, 10] }],
       },
     ],
@@ -958,30 +997,34 @@ export function StatusBadge(props: { state: OrderState }) {
 
   const lazyValidation = validateIndex(lazyPatch, { strict: true });
   assert.equal(lazyValidation.ok, false);
-  // Must flag missing file/symbol summaries, missing details, uncovered env key DEFAULT_CURRENCY, and uncovered dirs (src/domain, src/ui)!
+  // Must flag missing file/symbol summaries, missing details, missing tags, and uncovered env key DEFAULT_CURRENCY!
   assert.ok(lazyValidation.errors.some((e) => e.includes('code/config file(s) are missing summary')));
   assert.ok(lazyValidation.errors.some((e) => e.includes('public/private symbol(s) are missing summary')));
   assert.ok(
     lazyValidation.errors.some((e) => e.includes('code/config file(s) are missing or have invalid details'))
   );
   assert.ok(lazyValidation.errors.some((e) => e.includes('symbol(s) are missing or have invalid details')));
+  assert.ok(lazyValidation.errors.some((e) => e.includes('code/config file(s) are missing valid tags')));
+  assert.ok(lazyValidation.errors.some((e) => e.includes('symbol(s) are missing valid tags')));
   assert.ok(lazyValidation.errors.some((e) => e.includes('DEFAULT_CURRENCY')));
-  assert.ok(lazyValidation.errors.some((e) => e.includes('src/domain')));
-  assert.ok(lazyValidation.errors.some((e) => e.includes('src/ui')));
 
-  // 4. Populate complete summaries + details + env config + directory facts -> passes `validate --strict`!
+  // 4. Populate complete summaries + details + tags + env config -> passes `validate --strict`!
   const fileSummaries = {};
   const fileDetails = {};
+  const fileTags = {};
   for (const f of lazyPatch.files) {
     fileSummaries[f.id] = `Summary for ${f.path}.`;
     fileDetails[f.id] = {
       role: `Module ${f.path}.`,
       responsibilities: [`Implements ${f.path}.`],
     };
+    fileTags[f.id] = ['domain'];
   }
   const symbolSummaries = {};
+  const symbolTags = {};
   for (const s of lazyPatch.symbols) {
     symbolSummaries[s.id] = `Summary for ${s.qualified_name}.`;
+    symbolTags[s.id] = ['domain'];
   }
   const symbolDetails = {
     'sym:src/domain/types.ts#OrderPayload:interface': {
@@ -1059,8 +1102,10 @@ export function StatusBadge(props: { state: OrderState }) {
   const completePatch = applyPatch(lazyPatch, {
     file_summaries: fileSummaries,
     file_details: fileDetails,
+    file_tags: fileTags,
     symbol_summaries: symbolSummaries,
     symbol_details: symbolDetails,
+    symbol_tags: symbolTags,
     facts: [
       {
         id: 'fact:config:default-currency',
@@ -1068,20 +1113,6 @@ export function StatusBadge(props: { state: OrderState }) {
         statement: 'DEFAULT_CURRENCY configures fallback order currency (default USD).',
         data: { keys: ['DEFAULT_CURRENCY'], defaults: { DEFAULT_CURRENCY: 'USD' } },
         sources: [{ file: 'file:src/handlers/order.ts', symbol: 'sym:src/handlers/order.ts#OrderHandler.handle:method', lines: [20, 24] }],
-      },
-      {
-        id: 'fact:data:order-payload',
-        category: 'data',
-        statement: 'OrderPayload defines orderId and amount.',
-        data: { name: 'OrderPayload', fields: ['orderId', 'amount'] },
-        sources: [{ file: 'file:src/domain/types.ts', symbol: 'sym:src/domain/types.ts#OrderPayload:interface', lines: [1, 4] }],
-      },
-      {
-        id: 'fact:interface:ui-status-badge',
-        category: 'interface',
-        statement: 'StatusBadge renders Paid vs Open label for OrderState.',
-        data: { role: 'provider', channel: 'Component', identifiers: ['StatusBadge'], inputs: ['state'] },
-        sources: [{ file: 'file:src/ui/Badge.tsx', symbol: 'sym:src/ui/Badge.tsx#StatusBadge:function', lines: [2, 5] }],
       },
     ],
   }).index;
@@ -1126,7 +1157,7 @@ export function compute(a, b) {
     ['sym:src/calc.js#compute:function']
   );
 
-  // Patching only file summary/details and fact without symbol_summaries/symbol_details must fail strict validation
+  // Patching only file summary/details/tags and fact without symbol_summaries/symbol_details/symbol_tags must fail strict validation
   const withoutSymSummary = applyPatch(scanned, {
     file_summaries: { 'file:src/calc.js': 'Calculation helper.' },
     file_details: {
@@ -1135,12 +1166,13 @@ export function compute(a, b) {
         responsibilities: ['Exports compute() multiplication helper.'],
       },
     },
+    file_tags: { 'file:src/calc.js': ['utility'] },
     facts: [
       {
-        id: 'fact:overview:calc-entry',
-        category: 'overview',
+        id: 'fact:interface:calc-entry',
+        category: 'interface',
         statement: 'Calculation exposes compute().',
-        data: { entrypoints: ['sym:src/calc.js#compute:function'] },
+        data: { role: 'provider', channel: 'ModuleExport', identifiers: ['compute'] },
         sources: [{ file: 'file:src/calc.js', symbol: 'sym:src/calc.js#compute:function', lines: [4, 6] }],
       },
     ],
@@ -1151,8 +1183,9 @@ export function compute(a, b) {
   assert.ok(strictMissing.errors.some((e) => e.includes('sym:src/calc.js#compute:function')));
   assert.ok(strictMissing.errors.some((e) => e.includes('missing summary')));
   assert.ok(strictMissing.errors.some((e) => e.includes('missing or have invalid details')));
+  assert.ok(strictMissing.errors.some((e) => e.includes('missing valid tags')));
 
-  // Adding both symbol_summaries and symbol_details resolves the gap and passes strict validation
+  // Adding symbol_summaries, symbol_details, and symbol_tags resolves the gap and passes strict validation
   const withSymSummary = applyPatch(withoutSymSummary, {
     symbol_summaries: {
       'sym:src/calc.js#compute:function': 'Multiplies a and b (ignoring outdated docstring).',
@@ -1166,6 +1199,9 @@ export function compute(a, b) {
         side_effects: [],
         errors: [],
       },
+    },
+    symbol_tags: {
+      'sym:src/calc.js#compute:function': ['utility'],
     },
   }).index;
 
@@ -1392,17 +1428,22 @@ export function executeTask(taskId, attempt = 0) {
       sources: [{ file: 'file:src/worker.js', symbol: 'sym:src/worker.js#executeTask:function', lines: [3, 10] }],
     },
     {
-      id: 'fact:constraint:max-retries',
-      category: 'constraint',
-      statement: 'MAX_RETRIES caps retries at 3.',
-      data: { targets: ['sym:src/worker.js#MAX_RETRIES:constant'], values: { MAX_RETRIES: 3 } },
+      id: 'fact:flow:execute-task',
+      category: 'flow',
+      statement: 'executeTask runs up to MAX_RETRIES (3) against TASK_ENDPOINT.',
+      data: { trigger: 'executeTask', steps: ['sym:src/worker.js#executeTask:function'], values: { MAX_RETRIES: 3 } },
       sources: [{ file: 'file:src/worker.js', symbol: 'sym:src/worker.js#MAX_RETRIES:constant', lines: [1, 1] }],
     },
   ];
   const validFileSummaries = { 'file:src/worker.js': 'Task worker module.' };
+  const validFileTags = { 'file:src/worker.js': ['domain'] };
   const validSymbolSummaries = {
     'sym:src/worker.js#MAX_RETRIES:constant': 'Maximum task retry limit (3).',
     'sym:src/worker.js#executeTask:function': 'Executes a task with retry mode and endpoint.',
+  };
+  const validSymbolTags = {
+    'sym:src/worker.js#MAX_RETRIES:constant': ['config'],
+    'sym:src/worker.js#executeTask:function': ['domain'],
   };
   const validFileDetails = {
     'file:src/worker.js': {
@@ -1453,12 +1494,14 @@ export function executeTask(taskId, attempt = 0) {
   );
   assert.ok(strictDetailsOnly.errors.some((e) => e.includes('missing summary')));
 
-  // 10. Both summaries and valid details pass strict validation, todo, and status
+  // 10. Summaries, valid details, and valid tags pass strict validation, todo, and status
   const bothPresent = applyPatch(scanned, {
     file_summaries: validFileSummaries,
     symbol_summaries: validSymbolSummaries,
     file_details: validFileDetails,
     symbol_details: validSymbolDetails,
+    file_tags: validFileTags,
+    symbol_tags: validSymbolTags,
     facts: validFacts,
   }).index;
   const strictBoth = validateIndex(bothPresent, { strict: true });
@@ -1468,12 +1511,16 @@ export function executeTask(taskId, attempt = 0) {
   const status = buildStatus(bothPresent);
   assert.equal(status.files.summarized, 1);
   assert.equal(status.files.detailed, 1);
+  assert.equal(status.files.tagged, 1);
   assert.equal(status.files.unsummarized_required, 0);
   assert.equal(status.files.undetailed_required, 0);
+  assert.equal(status.files.untagged_required, 0);
   assert.equal(status.symbols.documented, 2);
   assert.equal(status.symbols.detailed, 2);
+  assert.equal(status.symbols.tagged, 2);
   assert.equal(status.symbols.undocumented_required, 0);
   assert.equal(status.symbols.undetailed_required, 0);
+  assert.equal(status.symbols.untagged_required, 0);
 });
 
 test('incremental sync preserves and migrates IDs in details, and todo exposes stale context + max-lines budget', async (t) => {
@@ -1911,4 +1958,384 @@ export function start() {
   assert.ok(
     badAddLinks.errors.some((e) => e.includes('repo and target_id must be non-empty strings'))
   );
+});
+
+test('Scoped 5 defaults enforce file/symbol tags and evidence-driven coverage gates (env_keys, scripts, schema_files) without fabricating utility-dir facts', async (t) => {
+  const tmp = makeTempDir('scoped5-coverage');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'package.json': JSON.stringify({
+      name: 'orders-api',
+      version: '1.0.0',
+      scripts: { build: 'tsc', test: 'node --test' },
+    }),
+    'db/schema.sql': `CREATE TABLE orders (id TEXT PRIMARY KEY, total INTEGER);\n`,
+    'src/app.js': `export function createApp() {\n  return process.env.PORT || '3000';\n}\n`,
+    'src/utils/format.js': `export function fmt(x) {\n  return String(x);\n}\n`,
+  });
+
+  const scanned = await scanRepository(tmp, { repoId: 'acme/orders-api' });
+  assert.equal(scanned.version, '0.3');
+  assert.deepEqual(Object.keys(scanned.taxonomy.fact_categories).sort(), [
+    'config',
+    'data',
+    'flow',
+    'interface',
+    'operations',
+  ]);
+  assert.equal(scanned.taxonomy.entity_tags.mode, 'strict');
+
+  // Strict validation rejects unknown tags
+  const badTagPatch = applyPatch(scanned, {
+    file_tags: { 'file:src/app.js': ['made-up-tag'] },
+  });
+  assert.equal(badTagPatch.ok, false);
+  assert.ok(badTagPatch.errors.some((e) => e.includes("unknown tag 'made-up-tag'")));
+
+  // Without coverage facts, strict validation reports uncovered PORT, scripts, and db/schema.sql
+  const missingCoverage = validateIndex(scanned, { strict: true });
+  assert.equal(missingCoverage.ok, false);
+  assert.ok(missingCoverage.errors.some((e) => e.includes('PORT')));
+  assert.ok(missingCoverage.errors.some((e) => e.includes('build')));
+  assert.ok(missingCoverage.errors.some((e) => e.includes('file:db/schema.sql')));
+
+  // Complete all files & symbols + satisfy evidence-driven coverage gates ONLY (no fact needed for src/utils/!)
+  const patched = applyPatch(scanned, {
+    file_summaries: {
+      'file:package.json': 'Package manifest and npm scripts.',
+      'file:db/schema.sql': 'SQL schema defining orders table.',
+      'file:src/app.js': 'Application entrypoint reading PORT.',
+      'file:src/utils/format.js': 'String formatting helper.',
+    },
+    file_details: {
+      'file:package.json': { role: 'Manifest', responsibilities: ['Defines scripts build and test.'] },
+      'file:db/schema.sql': { role: 'Database DDL', responsibilities: ['Defines orders table.'] },
+      'file:src/app.js': { role: 'App module', responsibilities: ['Reads PORT in createApp().'] },
+      'file:src/utils/format.js': { role: 'Utility module', responsibilities: ['Exports fmt().'] },
+    },
+    file_tags: {
+      'file:package.json': ['operations'],
+      'file:db/schema.sql': ['data'],
+      'file:src/app.js': ['config', 'interface'],
+      'file:src/utils/format.js': ['utility'],
+    },
+    symbol_summaries: {
+      'sym:src/app.js#createApp:function': 'Returns configured PORT or 3000.',
+      'sym:src/utils/format.js#fmt:function': 'Converts input to string.',
+    },
+    symbol_details: {
+      'sym:src/app.js#createApp:function': {
+        behavior: ['Reads process.env.PORT and falls back to 3000.'],
+        inputs: {},
+        outputs: 'Port string',
+        side_effects: ['Reads process.env.PORT'],
+        errors: [],
+      },
+      'sym:src/utils/format.js#fmt:function': {
+        behavior: ['Converts x using String(x).'],
+        inputs: { x: 'Value to stringify' },
+        outputs: 'String representation of x',
+        side_effects: [],
+        errors: [],
+      },
+    },
+    symbol_tags: {
+      'sym:src/app.js#createApp:function': ['config', 'interface'],
+      'sym:src/utils/format.js#fmt:function': ['utility'],
+    },
+    facts: [
+      {
+        id: 'fact:config:env-port',
+        category: 'config',
+        tags: ['config'],
+        statement: 'PORT sets HTTP listening port (default 3000).',
+        data: { keys: ['PORT'], defaults: { PORT: '3000' } },
+        sources: [{ file: 'file:src/app.js', symbol: 'sym:src/app.js#createApp:function', lines: [1, 3] }],
+      },
+      {
+        id: 'fact:operations:npm-scripts',
+        category: 'operations',
+        tags: ['operations'],
+        statement: 'Build and test npm scripts.',
+        data: { commands: { build: 'tsc', test: 'node --test' } },
+        sources: [{ file: 'file:package.json', symbol: null, lines: [1, 1] }],
+      },
+      {
+        id: 'fact:data:orders-table',
+        category: 'data',
+        tags: ['data'],
+        statement: 'SQL orders table stores id and total.',
+        data: { name: 'orders', fields: ['id', 'total'], format: 'sql' },
+        sources: [{ file: 'file:db/schema.sql', symbol: null, lines: [1, 1] }],
+      },
+    ],
+  });
+  assert.equal(patched.ok, true, JSON.stringify(patched.errors));
+
+  const strictRes = validateIndex(patched.index, { strict: true });
+  assert.equal(strictRes.ok, true, JSON.stringify(strictRes.errors));
+  assert.equal(buildTodo(patched.index).progress.complete, true);
+});
+
+test('custom fact-taxonomy.json supports extending/disabling defaults, open tags, query --tag, and linkable custom categories', async (t) => {
+  const tmp = makeTempDir('custom-taxonomy');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const repoA = path.join(tmp, 'repo-a');
+  const repoB = path.join(tmp, 'repo-b');
+
+  // Auto-discovered `fact-taxonomy.json` in repoA extends defaults, adds `security` + linkable `webhook`, disables `data`
+  writeFiles(repoA, {
+    'fact-taxonomy.json': JSON.stringify({
+      version: '1.0',
+      extends_defaults: true,
+      fact_categories: {
+        data: null,
+        security: {
+          description: 'AuthN/AuthZ and rate limit policies',
+          required_data: { targets: 'string[]', rules: 'string[]' },
+        },
+        webhook: {
+          description: 'Outbound/inbound webhook contracts',
+          required_data: { role: 'enum:provider|consumer', channel: 'string', identifiers: 'string[]' },
+          linkable: true,
+        },
+      },
+      entity_tags: {
+        values: {
+          billing: 'Billing and invoice domain logic',
+        },
+      },
+    }),
+    'src/pay.js': `export function charge(id) {\n  return id;\n}\n`,
+  });
+
+  // Repo B uses explicit `--config` with `extends_defaults: false` and `mode: "open"`
+  const customConfigB = path.join(tmp, 'repo-b-taxonomy.json');
+  fs.writeFileSync(
+    customConfigB,
+    JSON.stringify({
+      extends_defaults: false,
+      fact_categories: {
+        webhook: {
+          description: 'Webhook endpoints',
+          required_data: { role: 'enum:provider|consumer', channel: 'string', identifiers: 'string[]' },
+          linkable: true,
+        },
+      },
+      entity_tags: {
+        required_on_files: false,
+        required_on_symbols: false,
+        mode: 'open',
+        values: { payments: 'Payment handlers' },
+      },
+    })
+  );
+  writeFiles(repoB, {
+    'src/hook.js': `export function onPaid(evt) {\n  return evt;\n}\n`,
+  });
+
+  const scanA = await scanRepository(repoA, { repoId: 'acme/repo-a' });
+  assert.equal(scanA.taxonomy.source, 'fact-taxonomy.json');
+  assert.equal(scanA.taxonomy.fact_categories.data, undefined);
+  assert.ok(scanA.taxonomy.fact_categories.security);
+  assert.equal(scanA.taxonomy.fact_categories.webhook.linkable, true);
+  assert.ok(scanA.taxonomy.entity_tags.values.billing);
+
+  // `todo` exposes the active taxonomy dynamically
+  const todoA = buildTodo(scanA);
+  assert.ok(todoA.taxonomy.fact_categories.security);
+  assert.ok(todoA.taxonomy.entity_tags.values.billing);
+
+  const patchedA = applyPatch(scanA, {
+    file_summaries: { 'file:src/pay.js': 'Payment processor.' },
+    file_details: { 'file:src/pay.js': { role: 'Billing module', responsibilities: ['Processes charges.'] } },
+    file_tags: { 'file:src/pay.js': ['billing', 'security'] },
+    symbol_summaries: { 'sym:src/pay.js#charge:function': 'Charges invoice id.' },
+    symbol_details: {
+      'sym:src/pay.js#charge:function': {
+        behavior: ['Charges invoice id.'],
+        inputs: { id: 'Invoice id' },
+        outputs: 'Invoice id',
+        side_effects: [],
+        errors: [],
+      },
+    },
+    symbol_tags: { 'sym:src/pay.js#charge:function': ['billing'] },
+    facts: [
+      {
+        id: 'fact:security:charge-auth',
+        category: 'security',
+        tags: ['billing', 'security'],
+        statement: 'charge requires billing auth.',
+        data: { targets: ['sym:src/pay.js#charge:function'], rules: ['requireBillingScope'] },
+        sources: [{ file: 'file:src/pay.js', symbol: 'sym:src/pay.js#charge:function', lines: [1, 3] }],
+      },
+      {
+        id: 'fact:webhook:paid-consumer',
+        category: 'webhook',
+        tags: ['billing'],
+        statement: 'Consumes invoice.paid webhook.',
+        data: { role: 'consumer', channel: 'webhook', identifiers: ['invoice.paid'] },
+        sources: [{ file: 'file:src/pay.js', symbol: 'sym:src/pay.js#charge:function', lines: [1, 3] }],
+      },
+    ],
+  });
+  assert.equal(patchedA.ok, true, JSON.stringify(patchedA.errors));
+  assert.equal(validateIndex(patchedA.index, { strict: true }).ok, true);
+
+  // `query` supports `--tag` and `--section taxonomy`
+  const byTag = queryIndex(patchedA.index, { tag: 'security' });
+  assert.deepEqual(byTag.files.map((f) => f.id), ['file:src/pay.js']);
+  assert.deepEqual(byTag.symbols.map((s) => s.id), []);
+  assert.deepEqual(byTag.facts.map((f) => f.id), ['fact:security:charge-auth']);
+  const taxOnly = queryIndex(patchedA.index, { section: 'taxonomy' });
+  assert.equal(taxOnly.taxonomy.hash, patchedA.index.taxonomy.hash);
+
+  // Repo B loads custom config with open mode & custom tag not in `values`
+  const scanB = await scanRepository(repoB, { repoId: 'acme/repo-b', configPath: customConfigB });
+  const patchedB = applyPatch(scanB, {
+    file_summaries: { 'file:src/hook.js': 'Webhook provider.' },
+    file_details: { 'file:src/hook.js': { role: 'Webhook', responsibilities: ['Emits invoice.paid'] } },
+    file_tags: { 'file:src/hook.js': ['custom-open-tag'] },
+    symbol_summaries: { 'sym:src/hook.js#onPaid:function': 'Emits paid event.' },
+    symbol_details: {
+      'sym:src/hook.js#onPaid:function': {
+        behavior: ['Returns evt payload.'],
+        inputs: { evt: 'Event payload' },
+        outputs: 'Event payload',
+        side_effects: [],
+        errors: [],
+      },
+    },
+    facts: [
+      {
+        id: 'fact:webhook:paid-provider',
+        category: 'webhook',
+        statement: 'Provides invoice.paid webhook.',
+        data: { role: 'provider', channel: 'webhook', identifiers: ['invoice.paid'] },
+        sources: [{ file: 'file:src/hook.js', symbol: 'sym:src/hook.js#onPaid:function', lines: [1, 3] }],
+      },
+    ],
+  });
+  assert.equal(patchedB.ok, true, JSON.stringify(patchedB.errors));
+  assert.equal(validateIndex(patchedB.index, { strict: true }).ok, true);
+
+  // Cross-repo link matches custom `linkable: true` `webhook` category!
+  const linked = linkLoadedIndexes([
+    { key: 'a', index: patchedA.index },
+    { key: 'b', index: patchedB.index },
+  ]);
+  assert.equal(linked.report.interface_links.length, 1);
+  assert.equal(linked.report.interface_links[0].from, 'acme/repo-a::fact:webhook:paid-consumer');
+  assert.equal(linked.report.interface_links[0].to, 'acme/repo-b::fact:webhook:paid-provider');
+});
+
+test('sync handles taxonomy config evolution and validate --config detects taxonomy hash mismatch', async (t) => {
+  const tmp = makeTempDir('sync-taxonomy');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const cfgPath = path.join(tmp, 'fact-taxonomy.json');
+  writeFiles(tmp, {
+    'fact-taxonomy.json': JSON.stringify({
+      extends_defaults: true,
+      fact_categories: {
+        security: {
+          description: 'Security controls',
+          required_data: { targets: 'string[]' },
+        },
+      },
+      entity_tags: {
+        values: {
+          auth: 'Authentication logic',
+        },
+      },
+    }),
+    'src/auth.js': `export function checkAuth() {\n  return true;\n}\n`,
+  });
+
+  const scanned = await scanRepository(tmp, { repoId: 'acme/tax-sync' });
+  const patched = applyPatch(scanned, {
+    file_summaries: { 'file:src/auth.js': 'Auth helper.' },
+    file_details: { 'file:src/auth.js': { role: 'Auth', responsibilities: ['Checks auth'] } },
+    file_tags: { 'file:src/auth.js': ['auth'] },
+    symbol_summaries: { 'sym:src/auth.js#checkAuth:function': 'Returns true.' },
+    symbol_details: {
+      'sym:src/auth.js#checkAuth:function': {
+        behavior: ['Returns true.'],
+        outputs: 'boolean',
+        side_effects: [],
+        errors: [],
+      },
+    },
+    symbol_tags: { 'sym:src/auth.js#checkAuth:function': ['auth'] },
+    facts: [
+      {
+        id: 'fact:security:auth-check',
+        category: 'security',
+        tags: ['auth'],
+        statement: 'checkAuth validates requests.',
+        data: { targets: ['sym:src/auth.js#checkAuth:function'] },
+        sources: [{ file: 'file:src/auth.js', symbol: 'sym:src/auth.js#checkAuth:function', lines: [1, 3] }],
+      },
+      {
+        id: 'fact:interface:auth-fn',
+        category: 'interface',
+        tags: ['interface'],
+        statement: 'Exposes checkAuth.',
+        data: { role: 'provider', channel: 'Function', identifiers: ['checkAuth'] },
+        sources: [{ file: 'file:src/auth.js', symbol: 'sym:src/auth.js#checkAuth:function', lines: [1, 3] }],
+      },
+    ],
+  }).index;
+  assert.equal(validateIndex(patched, { strict: true, configPath: cfgPath, repoRoot: tmp }).ok, true);
+
+  // Update `fact-taxonomy.json`: remove `security` category, remove `auth` tag, change `interface` required_data
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      extends_defaults: true,
+      fact_categories: {
+        interface: {
+          description: 'Updated interface requiring inputs',
+          required_data: {
+            role: 'enum:provider|consumer',
+            channel: 'string',
+            identifiers: 'string[]',
+            inputs: 'string[]',
+          },
+          linkable: true,
+        },
+      },
+    })
+  );
+
+  // `validate --config` before `sync` catches taxonomy hash mismatch
+  const staleHashCheck = validateIndex(patched, { configPath: cfgPath, repoRoot: tmp });
+  assert.equal(staleHashCheck.ok, false);
+  assert.ok(staleHashCheck.errors.some((e) => e.includes('taxonomy hash')));
+
+  const { index: synced, report } = await syncRepository(tmp, patched);
+  assert.equal(report.taxonomy_changed, true);
+  assert.deepEqual(report.taxonomy_diff.removed_categories, ['security']);
+  assert.deepEqual(report.taxonomy_diff.changed_categories, ['interface']);
+  assert.deepEqual(report.taxonomy_diff.removed_tags, ['auth']);
+
+  const secFact = synced.facts.find((f) => f.id === 'fact:security:auth-check');
+  assert.equal(secFact.stale, true);
+  assert.match(secFact.stale_reason, /taxonomy_category_removed:security/);
+  assert.match(secFact.stale_reason, /taxonomy_tags_invalid/);
+
+  const ifaceFact = synced.facts.find((f) => f.id === 'fact:interface:auth-fn');
+  assert.equal(ifaceFact.stale, true);
+  assert.match(ifaceFact.stale_reason, /taxonomy_category_changed:interface/);
+
+  const authFile = synced.files.find((f) => f.id === 'file:src/auth.js');
+  assert.equal(authFile.stale, true);
+  const authSym = synced.symbols.find((s) => s.id === 'sym:src/auth.js#checkAuth:function');
+  assert.equal(authSym.stale, true);
+
+  const todoAfter = buildTodo(synced);
+  assert.ok(todoAfter.files_by_directory.src[0].tag_errors.some((e) => e.includes("unknown tag 'auth'")));
 });

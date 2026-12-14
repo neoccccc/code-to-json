@@ -1,4 +1,4 @@
-# Staleness Cascade Rules & Category `data` Quick Reference
+# Staleness Cascade Rules & Dynamic Taxonomy Reference (v0.3)
 
 ## 1. How `stale_reason` Values Map to Required Action
 
@@ -7,44 +7,47 @@ Every stale fact in `fact-cli.mjs todo` carries one or more deterministic `stale
 | `stale_reason` Prefix | Meaning | Required Action |
 | :--- | :--- | :--- |
 | `modified_symbol:<sym>` | A symbol directly cited in `sources` or `data` changed its AST hash. | Read `<sym>`'s updated lines; upsert the fact if behavior/literals changed, or pass `mark_fresh` if unchanged. |
-| `modified_file:<file>` | A non-symbol file cited in `sources` or `data` (e.g. `package.json`, IaC config) changed. | Read `<file>`; update `data`/`statement`/`sources.lines` or `mark_fresh`. |
-| `deleted_file:<file>` / `deleted_symbol:<sym>` | A cited file or symbol was removed (and not renamed). | Either point `sources`/`data` to its replacement symbol/file via `facts` upsert, or remove the obsolete fact via `delete_facts`. |
-| `upstream_symbol_changed:<root>-><sym>` | `<root>` changed its `signature`, `exported` flag, or constant `value`, and `<sym>` transitively calls/references `<root>` in the AST. | Check whether `<root>`'s new contract/value alters this fact's `statement` or `data` (e.g., an updated limit or parameter); upsert or `mark_fresh`. |
+| `modified_file:<file>` | A non-symbol file cited in `sources` or `data` (e.g. `package.json`, `.sql`, IaC config) changed. | Read `<file>`; update `data`/`statement`/`sources.lines` or `mark_fresh`. |
+| `deleted_file:<file>` / `deleted_symbol:<sym>` | A cited file or symbol was removed (and not renamed). | Point `sources`/`data` to its replacement symbol/file via `facts` upsert, or remove the obsolete fact via `delete_facts`. |
+| `upstream_symbol_changed:<root>-><sym>` | `<root>` changed its `signature`, `exported` flag, or constant `value`, and `<sym>` transitively calls/references `<root>` in the AST. | Check whether `<root>`'s new contract/value alters this fact's `statement` or `data`; upsert or `mark_fresh`. |
 | `deleted_upstream_symbol:<root>-><sym>` | `<root>` was deleted while `<sym>` referenced it. | Inspect `<sym>` and update or delete the impacted fact. |
 | `callee_body_changed:<callee>-><caller>` | Direct 1-hop `<callee>` changed its internal body (same signature). | Verify whether `<callee>`'s behavior change alters `<caller>`'s documented contract; upsert or `mark_fresh`. |
-| `upstream_fact_stale:<fact>` / `upstream_fact_updated:<fact>` | Upstream `<fact>` embedded in this fact's `data` went stale or changed its `{ statement, data }`. | Resolve `<fact>` first (`dependency_depth` lower), then update or `mark_fresh` this downstream fact. |
+| `upstream_fact_stale:<fact>` / `upstream_fact_updated:<fact>` | Upstream `<fact>` embedded in this fact's `data` went stale or changed its `{ statement, tags, data }`. | Resolve `<fact>` first (`dependency_depth` lower), then update or `mark_fresh` this downstream fact. |
 | `deleted_fact:<fact>` | Upstream `<fact>` embedded in this fact's `data` was deleted. | Remove `<fact>` from `data` (upserting this fact) or delete this fact via `delete_facts`. |
 | `linked_repo_fact_changed:<repo>::<fact>` / `linked_target_deleted:<repo>::<fact>` | Remote repo's linked fact changed its `target_hash` or was deleted during `fact-cli link`. | Inspect the remote repo's updated fact (`fact-cli query --index <remote_index> --id <fact>`) and align local `statement`/`data` or `mark_fresh`. |
+| `taxonomy_category_removed:<cat>` | Category `<cat>` was removed in the active taxonomy config. | Migrate the fact to an active category (`facts` upsert + `delete_facts`) or delete it via `delete_facts`. |
+| `taxonomy_category_changed:<cat>` | Category `<cat>` changed its `required_data`, `linkable`, or `require_coverage` in the active taxonomy. | Upsert the fact so `data` satisfies the updated schema, or `mark_fresh` if already compliant. |
+| `taxonomy_tags_invalid` | One or more `fact.tags` are not present in strict `entity_tags.values`. | Upsert the fact with valid `tags` from `todo.taxonomy.entity_tags.values`. |
 
 ---
 
-## 2. Required Concrete `data` Keys per Category
+## 2. Default Scoped 5 `fact_categories` (`required_data` & `require_coverage`)
 
-When upserting or adding facts in `patch`, `fact.data` must be non-empty and satisfy its category contract:
+When no custom `fact-taxonomy.json` overrides them, `fact_index.json` uses the Scoped 5 categories (check `todo.taxonomy.fact_categories` when a custom config is active):
 
-| `category` | Required `data` Keys | Optional `data` Keys |
-| :--- | :--- | :--- |
-| **`overview`** | `entrypoints` (`string[]`) | `runtime`, `module_system`, `values` |
-| **`architecture`** | `targets` (`string[]`) | `boundaries`, `values` |
-| **`interface`** | `role` (`"provider"` \| `"consumer"`), `channel` (`string`), `identifiers` (`string[]`, min 1) | `inputs`, `outputs`, `callback_identifiers`, `values` |
-| **`data`** | `name` (`string`), `fields` (`array` \| `object`) | `format`, `values` |
-| **`flow`** | `trigger` (`string`), `steps` (`string[]`, min 1) | `outputs`, `values` |
-| **`config`** | `keys` (`string[]`, min 1) | `defaults`, `required`, `values` |
-| **`operations`** | `commands` (`object` \| `string[]`) | `files`, `values` |
-| **`constraint`** | `targets` (`string[]`), `values` (`object`, min 1) | `enforced_by` |
+| `category` | Required `data` Keys | Optional `data` Keys | `linkable` | `require_coverage` |
+| :--- | :--- | :--- | :--- | :--- |
+| **`interface`** | `role` (`enum:provider\|consumer`), `channel` (`string`), `identifiers` (`string[]`) | `inputs`, `outputs`, `callback_identifiers`, `values` | `true` | `[]` |
+| **`flow`** | `trigger` (`string`), `steps` (`string[]`) | `outputs`, `values` | `false` | `[]` |
+| **`config`** | `keys` (`string[]`) | `defaults`, `required`, `values` | `false` | `["env_keys"]` |
+| **`operations`** | `commands` (`object\|string[]`) | `files`, `values` | `false` | `["scripts"]` |
+| **`data`** | `name` (`string`), `fields` (`object\|array`) | `format`, `values` | `false` | `["schema_files"]` |
+
+Default strict `entity_tags`: `config`, `data`, `domain`, `interface`, `operations`, `security`, `state`, `utility`.
 
 ---
 
-## 3. Auditing `existing_summary` & `existing_details` Before Updating or `mark_fresh`
+## 3. Auditing `existing_summary`, `existing_details` & `existing_tags`
 
-During `sync`, modified files and symbols keep their previous `summary` and `details` (`existing_summary` / `existing_details` in `todo`) with `stale: true` so you can audit them against the code diff and refreshed AST metadata (`params`, `throws`, `env_keys`, `branches`, `line_count`) rather than rewriting from scratch:
+During `sync`, modified files and symbols keep their previous `summary`, `details`, and `tags` (`existing_summary`, `existing_details`, `existing_tags` in `todo`) with `stale: true`:
 
 1. **Compare `existing_details` against AST metadata in `todo`:**
-   * **Callables (`function`, `method`, `constructor`)**: Verify `inputs` covers every current AST `params[].name` (and defaults), `errors` is non-empty when AST `throws.length > 0`, `behavior` reflects any added/removed logic (and has `>= 2` items when `line_count >= 15` or `branches >= 2`), and `outputs` / `side_effects` match the updated implementation.
-   * **Types (`interface`, `type`, `enum`) & `class`**: Verify `purpose`, `fields`, `invariants`, and `state` reflect any added, renamed, or removed fields/members.
-   * **Constants, variables, properties, namespaces**: Verify `purpose` still reflects the exact literal, shape, or role (there is no primitive-value exemption).
+   * **Callables (`function`, `method`, `constructor`)**: Verify `inputs` covers every current AST `params[].name`, `errors` is non-empty when AST `throws.length > 0`, `behavior` reflects current logic (`>= 2` items when `line_count >= 15` or `branches >= 2`), and `outputs` / `side_effects` match.
+   * **Types (`interface`, `type`, `enum`) & `class`**: Verify `purpose`, `fields`, `invariants`, and `state` reflect current fields/members.
+   * **Constants, variables, properties, namespaces**: Verify `purpose` reflects the exact literal, shape, or role.
    * **`env_keys` coverage**: Ensure every key in AST `sym.env_keys` appears inside `symbol.details`.
    * **Files**: Verify `role`, `responsibilities`, `side_effects`, and `internal_flow` match the file's current exports and control flow.
+   * **Tags (`existing_tags`)**: Verify tags accurately classify the file/symbol and satisfy `tag_errors` (`[]`).
 2. **Decide `patch` action:**
-   * If `existing_summary` and every field of `existing_details` remain completely accurate and pass `detail_errors` (i.e. `detail_errors.length === 0`), you may clear staleness with `mark_fresh`.
-   * Otherwise, emit updated `file_summaries` / `file_details` and/or `symbol_summaries` / `symbol_details` via `patch` (do **not** use `mark_fresh` to mask stale or incomplete `details`).
+   * If `existing_summary`, every field of `existing_details`, and `existing_tags` remain completely accurate and pass `detail_errors` + `tag_errors`, you may clear staleness with `mark_fresh`.
+   * Otherwise, emit updated `file_summaries` / `file_details` / `file_tags` and/or `symbol_summaries` / `symbol_details` / `symbol_tags` via `patch`.

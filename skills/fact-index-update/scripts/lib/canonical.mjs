@@ -1,22 +1,16 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { canonicalizeTaxonomy, getDefaultTaxonomy } from './taxonomy.mjs';
 
-export const INDEX_VERSION = '0.2';
+export const INDEX_VERSION = '0.3';
 
-export const FACT_CATEGORIES = [
-  'overview',
-  'architecture',
-  'interface',
-  'data',
-  'flow',
-  'config',
-  'operations',
-  'constraint',
-];
+export const DEFAULT_FACT_CATEGORIES = Object.keys(
+  getDefaultTaxonomy().fact_categories
+).sort(compareStrings);
+export const FACT_CATEGORIES = DEFAULT_FACT_CATEGORIES;
 
-export const FACT_ID_REGEX =
-  /^fact:(overview|architecture|interface|data|flow|config|operations|constraint):[a-z0-9]+(-[a-z0-9]+)*$/;
+export const FACT_ID_REGEX = /^fact:[a-z][a-z0-9-]*:[a-z0-9]+(-[a-z0-9]+)*$/;
 
 export function toPosixPath(relPath) {
   return relPath.split(path.sep).join('/').replace(/^\.\//, '');
@@ -79,6 +73,7 @@ export function sortObjectKeysDeep(value) {
 export function hashFactContent(fact) {
   const payload = JSON.stringify({
     statement: fact.statement || '',
+    tags: uniqueSorted(fact.tags || []),
     data: sortObjectKeysDeep(fact.data || {}),
   });
   return sha256Text(payload);
@@ -136,6 +131,7 @@ function canonicalizeFile(file) {
     imports,
     exports: uniqueSorted(file.exports || []),
     env_keys: uniqueSorted(file.env_keys || []),
+    tags: uniqueSorted(file.tags || []),
     summary: file.summary ?? null,
     details: file.details ? sortObjectKeysDeep(file.details) : null,
     stale: Boolean(file.stale),
@@ -170,6 +166,7 @@ function canonicalizeSymbol(sym) {
     throws: uniqueSorted(sym.throws || []),
     env_keys: uniqueSorted(sym.env_keys || []),
     branches: Number.isInteger(sym.branches) && sym.branches >= 0 ? sym.branches : 0,
+    tags: uniqueSorted(sym.tags || []),
     summary: sym.summary ?? null,
     details: sym.details ? sortObjectKeysDeep(sym.details) : null,
     stale: Boolean(sym.stale),
@@ -219,6 +216,7 @@ function canonicalizeFact(fact) {
   return {
     id: fact.id,
     category: fact.category,
+    tags: uniqueSorted(fact.tags || []),
     statement: fact.statement,
     data: sortObjectKeysDeep(fact.data || {}),
     links: dedupedLinks,
@@ -269,6 +267,7 @@ export function canonicalizeIndex(index) {
     dirty: Boolean(index.snapshot?.dirty),
     generated_at: index.snapshot?.generated_at || new Date().toISOString(),
   };
+  out.taxonomy = canonicalizeTaxonomy(index.taxonomy);
   out.repo = {
     id: index.repo.id,
     name: index.repo.name,
