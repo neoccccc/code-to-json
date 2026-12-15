@@ -9,32 +9,32 @@ description: >-
 
 Incrementally synchronize an existing `fact_index.json` (`v0.3`) across changed files, taxonomy updates, and linked repositories.
 
-> **Precondition:** `<repo_root>/fact_index.json` must already exist (use `code-to-json` to bootstrap an unindexed repo). Run `sync`, never `scan`, on an existing index.
+> **Precondition:** `<repo_root>/ai-docs/fact_index.json` must already exist (use `code-to-json` to bootstrap an unindexed repo). Run `sync`, never `scan`, on an existing index.
 
 Resolve `<skill_dir>` to the directory containing this `SKILL.md`. If `fact-cli.mjs` fails with `Cannot find package 'web-tree-sitter'`, run `npm install --prefix <skill_dir>` once.
 
 ## Incremental Update Workflow
 
 ### Step 1: Sync AST, Taxonomy & Staleness Cascade
-Run `sync` against `<repo_root>/fact_index.json` (pass `--config` if using a taxonomy path outside `fact-taxonomy.json` or `.fact-index/taxonomy.json`):
+Run `sync` against `<repo_root>/ai-docs/fact_index.json` (`--index` defaults to `<repo_root>/ai-docs/fact_index.json`; pass `--config` if using a taxonomy path outside `fact-taxonomy.json` or `.fact-index/taxonomy.json`):
 
 ```bash
-node <skill_dir>/scripts/fact-cli.mjs sync --repo <repo_root> --index <repo_root>/fact_index.json [--config <taxonomy.json>]
+node <skill_dir>/scripts/fact-cli.mjs sync --repo <repo_root> [--index <repo_root>/ai-docs/fact_index.json] [--config <taxonomy.json>]
 ```
 
 ### Step 2: Optional Cross-Repo Link
 If sibling repositories' `fact_index.json` files are present, run `link` to resolve `linkable` `provider`/`consumer` facts and check `target_hash` for upstream contract changes:
 
 ```bash
-node <skill_dir>/scripts/fact-cli.mjs link <repo_root>/fact_index.json <sibling_repo>/fact_index.json [...]
+node <skill_dir>/scripts/fact-cli.mjs link <repo_root>/ai-docs/fact_index.json <sibling_repo>/ai-docs/fact_index.json [...]
 ```
 
 ### Step 3: Loop `todo` -> `patch` Until `todo.progress.complete === true`
 Fetch `plan` once for active `taxonomy` and shard count (if many files are stale/added, partition with `todo --shard <k>/<N> --all --no-taxonomy` across parallel subagents and merge via `patch --input-dir`), or loop `todo` -> `patch`:
 
 ```bash
-node <skill_dir>/scripts/fact-cli.mjs plan --index <repo_root>/fact_index.json
-node <skill_dir>/scripts/fact-cli.mjs todo --index <repo_root>/fact_index.json --no-taxonomy --limit 25 --max-lines 3000
+node <skill_dir>/scripts/fact-cli.mjs plan --index <repo_root>/ai-docs/fact_index.json
+node <skill_dir>/scripts/fact-cli.mjs todo --index <repo_root>/ai-docs/fact_index.json --no-taxonomy --limit 25 --max-lines 3000
 ```
 
 For each batch, read the modified/added files cited in `todo`, resolve stale items in topological order (`dependency_depth: 0` upward), audit `existing_summary`/`existing_details`/`existing_tags`, and apply a targeted compact patch with `--partial`:
@@ -46,7 +46,7 @@ For each batch, read the modified/added files cited in `todo`, resolve stale ite
 * **`add_links`**: Attach `"origin": "manual"` cross-repo links when needed.
 
 ```bash
-node <skill_dir>/scripts/fact-cli.mjs patch --index <repo_root>/fact_index.json --partial --input - <<'EOF'
+node <skill_dir>/scripts/fact-cli.mjs patch --index <repo_root>/ai-docs/fact_index.json --partial --input - <<'EOF'
 {
   "files": {
     "file:<path>": {
@@ -75,7 +75,7 @@ EOF
 **You are done only when `todo.progress.complete === true` and `validate --strict` exits `0` (`"ok": true`):**
 
 ```bash
-node <skill_dir>/scripts/fact-cli.mjs validate --index <repo_root>/fact_index.json --strict [--config <taxonomy.json>]
+node <skill_dir>/scripts/fact-cli.mjs validate --index <repo_root>/ai-docs/fact_index.json --strict [--config <taxonomy.json>]
 ```
 
 ## Rules

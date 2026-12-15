@@ -874,8 +874,9 @@ test('both skills include standalone package.json and run cleanly when copied in
   );
   assert.equal(scanRes.ok, true);
 
-  // Ensure `.github/skills/` files themselves were ignored during scan!
-  const index = readJsonFile(path.join(targetRepo, 'fact_index.json'));
+  // Ensure `.github/skills/` and `ai-docs/` files themselves were ignored during scan!
+  const defaultIndexPath = path.join(targetRepo, 'ai-docs', 'fact_index.json');
+  const index = readJsonFile(defaultIndexPath);
   assert.deepEqual(
     index.files.map((f) => f.path),
     ['src/worker.js']
@@ -904,10 +905,16 @@ test('both skills include standalone package.json and run cleanly when copied in
       },
     ],
   });
-  execFileSync('node', [copiedBootstrapCli, 'patch', '--index', path.join(targetRepo, 'fact_index.json'), '--input', '-'], {
+  execFileSync('node', [copiedBootstrapCli, 'patch', '--index', defaultIndexPath, '--input', '-'], {
     input: patchPayload,
     encoding: 'utf8',
   });
+
+  // Verify validate without --repo infers repo root from <repo>/ai-docs/fact_index.json
+  const valRes = JSON.parse(
+    execFileSync('node', [copiedUpdateCli, 'validate', '--index', defaultIndexPath], { encoding: 'utf8' })
+  );
+  assert.equal(valRes.ok, true);
 
   // Modify RETRIES = 5 -> verify standalone `fact-index-update` `sync` cascades `worker-retries` to stale!
   writeFiles(targetRepo, {

@@ -1,0 +1,10 @@
+{
+  "name": "doc-generate-skill",
+  "version": "0.1.0",
+  "description": "Self-contained Markdown document generation and incremental update skill from Document Contracts (*.contract.json) and fact_index.json (v0.3).",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

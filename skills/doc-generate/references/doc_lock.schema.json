@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://code-to-json.local/schemas/doc_lock.schema.json",
+  "title": "Document Contract Lockfile (v0.1)",
+  "description": "Incremental cache, section/input hash bindings, Level 2 focus selections, and provenance metadata for generated Markdown documents.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "contract_id",
+    "contract_hash",
+    "repo_id",
+    "index_snapshot",
+    "output_path",
+    "provenance",
+    "updated_at",
+    "instance_order",
+    "instances"
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema_version": { "type": "string", "const": "0.1" },
+    "contract_id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "contract_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "contract_path": { "type": ["string", "null"] },
+    "repo_id": { "type": ["string", "null"] },
+    "index_snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "dirty", "generated_at"],
+      "properties": {
+        "commit": { "type": ["string", "null"] },
+        "dirty": { "type": "boolean" },
+        "generated_at": { "type": ["string", "null"] }
+      }
+    },
+    "taxonomy_hash": { "type": ["string", "null"] },
+    "output_path": { "type": "string", "minLength": 1 },
+    "provenance": { "type": "string", "enum": ["lockfile_only", "footnote", "inline"] },
+    "updated_at": { "type": "string", "minLength": 1 },
+    "assembled_at": { "type": ["string", "null"] },
+    "output_sha256": { "type": ["string", "null"] },
+    "instance_order": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "instances": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "instance_id",
+          "section_id",
+          "heading",
+          "level",
+          "mode",
+          "on_empty",
+          "allow_manual_blocks",
+          "status",
+          "section_hash",
+          "input_hash",
+          "matched_ids",
+          "needs_focus_binding",
+          "stale",
+          "content",
+          "content_hash"
+        ],
+        "properties": {
+          "instance_id": { "type": "string", "minLength": 1 },
+          "section_id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+          "group": { "type": ["string", "null"] },
+          "display_group": { "type": ["string", "null"] },
+          "heading": { "type": "string", "minLength": 1 },
+          "level": { "type": "integer", "minimum": 2, "maximum": 4 },
+          "mode": { "type": "string", "enum": ["deterministic", "synthesized"] },
+          "on_empty": { "type": "string", "enum": ["omit", "placeholder", "error"] },
+          "allow_manual_blocks": { "type": "boolean" },
+          "status": {
+            "type": "string",
+            "enum": ["ready", "omitted_empty", "placeholder_empty", "error_empty"]
+          },
+          "section_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "input_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "matched_ids": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "needs_focus_binding": { "type": "boolean" },
+          "focus_selected_ids": {
+            "type": ["array", "null"],
+            "items": { "type": "string" }
+          },
+          "focus_excluded_ids": {
+            "type": ["array", "null"],
+            "items": { "type": "string" }
+          },
+          "estimated_tokens": { "type": "integer", "minimum": 0 },
+          "stale": { "type": "boolean" },
+          "stale_reason": { "type": ["string", "null"] },
+          "content": { "type": "string" },
+          "content_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "existing_content": { "type": ["string", "null"] },
+          "existing_focus_selected_ids": {
+            "type": ["array", "null"],
+            "items": { "type": "string" }
+          },
+          "existing_focus_excluded_ids": {
+            "type": ["array", "null"],
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

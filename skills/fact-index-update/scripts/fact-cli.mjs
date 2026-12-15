@@ -13,6 +13,13 @@ import {
 import { applyPatch, validateIndex } from './lib/patch-validate.mjs';
 import { scanRepository, syncRepository } from './lib/repo-scan.mjs';
 
+const DEFAULT_INDEX_REL = path.join('ai-docs', 'fact_index.json');
+
+function inferRepoRootFromIndex(indexPath) {
+  const dir = path.dirname(path.resolve(indexPath));
+  return path.basename(dir) === 'ai-docs' ? path.dirname(dir) : dir;
+}
+
 const HELP_TEXT = `code-to-json CLI (v0.3)
 
 Usage:
@@ -21,26 +28,26 @@ Usage:
 Commands:
   scan      Scan repository AST/files and generate initial fact_index.json
               --repo <dir>        Target repository root (default: .)
-              --out <file>        Output JSON path (default: <repo>/fact_index.json)
+              --out <file>        Output JSON path (default: <repo>/ai-docs/fact_index.json)
               --repo-id <id>      Explicit repo ID override (e.g. org/service)
               --config <file>     Optional taxonomy config JSON (default: auto-discover fact-taxonomy.json)
               --include-tests     Include test, spec, mock, fixture, and story files (excluded by default)
 
   sync      Incrementally update existing fact_index.json after code/PR changes
               --repo <dir>        Target repository root (default: .)
-              --index <file>      Existing fact_index.json (default: <repo>/fact_index.json)
+              --index <file>      Existing fact_index.json (default: <repo>/ai-docs/fact_index.json)
               --config <file>     Optional taxonomy config JSON (default: auto-discover or preserve existing)
               --include-tests     Include test/fixture files (auto-preserved from existing index if omitted)
 
   status    Print coverage and staleness summary for fact_index.json
-              --index <file>      Path to fact_index.json (default: ./fact_index.json)
+              --index <file>      Path to fact_index.json (default: ./ai-docs/fact_index.json)
 
   plan      Compute balanced work shards, tier counts, repo-wide gaps, and taxonomy
-              --index <file>      Path to fact_index.json (default: ./fact_index.json)
+              --index <file>      Path to fact_index.json (default: ./ai-docs/fact_index.json)
               --shards <n>        Override recommended shard count
 
   todo      List unenriched or stale files, symbols, and facts in directory batches
-              --index <file>      Path to fact_index.json (default: ./fact_index.json)
+              --index <file>      Path to fact_index.json (default: ./ai-docs/fact_index.json)
               --limit <n>         Max files per batch (default: 25)
               --max-lines <n>     Max cumulative file lines per batch (default: 3000)
               --dir <prefix>      Filter queue to a specific directory subtree
@@ -51,23 +58,23 @@ Commands:
               --pretty            Pretty-print JSON output (compact single-line by default)
 
   patch     Apply semantic summaries, details, tags, facts, and links
-              --index <file>      Path to fact_index.json (default: ./fact_index.json)
+              --index <file>      Path to fact_index.json (default: ./ai-docs/fact_index.json)
               --input <file|->    JSON patch file path (repeatable), or '-' to read stdin
               --input-dir <dir>   Directory of *.json patch files to merge in sorted order
               --partial           Apply valid entries even if some fail validation (exits 1 on errors)
               --dry-run           Validate and compute counts without writing fact_index.json
 
   validate  Validate structure, IDs, taxonomy tags, required concrete data, and source bounds
-              --index <file>      Path to fact_index.json (default: ./fact_index.json)
+              --index <file>      Path to fact_index.json (default: ./ai-docs/fact_index.json)
               --config <file>     Optional taxonomy config JSON to verify hash match against index
-              --repo <dir>        Repository root for relative config paths (default: index parent dir)
+              --repo <dir>        Repository root for relative config paths (default: inferred repo root from index path)
               --strict            Fail if any file, symbol, or fact is stale or completeness gates fail
 
   link      Resolve cross-repo package and linkable provider/consumer facts
               <index1> <index2> [...]   Paths to two or more fact_index.json files
 
   query     Slice fact_index.json for downstream Document Contracts
-              --index <file>      Path to fact_index.json (default: ./fact_index.json)
+              --index <file>      Path to fact_index.json (default: ./ai-docs/fact_index.json)
               --section <name>    all | repo | taxonomy | files | symbols | facts (default: all)
               --category <cat>    Filter facts by category
               --tag <tag>         Filter files, symbols, and facts by tag
@@ -190,7 +197,7 @@ async function main() {
 
   if (command === 'scan') {
     const repoRoot = path.resolve(values.repo || '.');
-    const outPath = path.resolve(values.out || path.join(repoRoot, 'fact_index.json'));
+    const outPath = path.resolve(values.out || path.join(repoRoot, DEFAULT_INDEX_REL));
     const index = await scanRepository(repoRoot, {
       outPath,
       repoId: values['repo-id'] || null,
@@ -209,7 +216,7 @@ async function main() {
 
   if (command === 'sync') {
     const repoRoot = path.resolve(values.repo || '.');
-    const indexPath = path.resolve(values.index || path.join(repoRoot, 'fact_index.json'));
+    const indexPath = path.resolve(values.index || path.join(repoRoot, DEFAULT_INDEX_REL));
     if (!fs.existsSync(indexPath)) {
       throw new Error(`Existing index not found at '${indexPath}'. Run 'scan' first.`);
     }
@@ -234,14 +241,14 @@ async function main() {
   }
 
   if (command === 'status') {
-    const indexPath = path.resolve(values.index || './fact_index.json');
+    const indexPath = path.resolve(values.index || DEFAULT_INDEX_REL);
     const index = readJsonFile(indexPath);
     printJson(buildStatus(index));
     return;
   }
 
   if (command === 'plan') {
-    const indexPath = path.resolve(values.index || './fact_index.json');
+    const indexPath = path.resolve(values.index || DEFAULT_INDEX_REL);
     const index = readJsonFile(indexPath);
     let parsedShards = null;
     if (values.shards !== undefined) {
@@ -255,7 +262,7 @@ async function main() {
   }
 
   if (command === 'todo') {
-    const indexPath = path.resolve(values.index || './fact_index.json');
+    const indexPath = path.resolve(values.index || DEFAULT_INDEX_REL);
     const index = readJsonFile(indexPath);
     const parsedLimit = values.limit ? Number.parseInt(values.limit, 10) : 25;
     const limit = Number.isNaN(parsedLimit) ? 25 : parsedLimit;
@@ -282,7 +289,7 @@ async function main() {
   }
 
   if (command === 'patch') {
-    const indexPath = path.resolve(values.index || './fact_index.json');
+    const indexPath = path.resolve(values.index || DEFAULT_INDEX_REL);
     let currentIndex = readJsonFile(indexPath);
     const sources = collectPatchSources(values.input, values['input-dir']);
 
@@ -339,12 +346,12 @@ async function main() {
   }
 
   if (command === 'validate') {
-    const indexPath = path.resolve(values.index || './fact_index.json');
+    const indexPath = path.resolve(values.index || DEFAULT_INDEX_REL);
     const index = readJsonFile(indexPath);
     const result = validateIndex(index, {
       strict: values.strict,
       configPath: values.config ? path.resolve(values.config) : null,
-      repoRoot: values.repo ? path.resolve(values.repo) : path.dirname(indexPath),
+      repoRoot: values.repo ? path.resolve(values.repo) : inferRepoRootFromIndex(indexPath),
     });
     printJson({
       ok: result.ok,
@@ -380,7 +387,7 @@ async function main() {
   }
 
   if (command === 'query') {
-    const indexPath = path.resolve(values.index || './fact_index.json');
+    const indexPath = path.resolve(values.index || DEFAULT_INDEX_REL);
     const index = readJsonFile(indexPath);
     const slice = queryIndex(index, {
       section: values.section || 'all',
