@@ -6,7 +6,7 @@ Formal JSON Schema: [doc_contract.schema.json](./doc_contract.schema.json).
 
 ## 1. Portability & Leak Rules
 
-Contracts stay portable across repositories because concrete `file:*`, `sym:*`, and `fact:*` bindings live exclusively in each repo's downstream `.doc-contracts/` lockfile. `contract-cli.mjs lint` enforces:
+Contracts stay portable across repositories because concrete `file:*`, `sym:*`, and `fact:*` bindings live exclusively in each repo's downstream `ai-docs/.doc-contracts/` lockfile. `contract-cli.mjs lint` enforces:
 
 * **Allowed selector keys only**: `select` accepts only `repo`, `facts`, `symbols`, and `files` (keys like `ids`, `paths`, `file_ids`, `symbol_ids`, or `fact_ids` are rejected).
 * **Zero embedded IDs or code paths**: `file:*`, `sym:*`, `fact:<cat>:<slug>`, repo-relative source paths (`src/...`, `lib/...`, `packages/...`), and absolute OS paths are rejected across contract strings (`output.default_path` accepts only a relative `*.md` path without `..`).
@@ -92,7 +92,7 @@ Sections combine any subset of `repo`, `facts`, `symbols`, and `files` (filters 
   "fact_index_version": "0.3",
   "output": {
     "format": "markdown",
-    "default_path": "docs/BOUNDARIES.md",
+    "default_path": "ai-docs/generated/BOUNDARIES.md",
     "provenance": "lockfile_only"
   },
   "requires_taxonomy": {

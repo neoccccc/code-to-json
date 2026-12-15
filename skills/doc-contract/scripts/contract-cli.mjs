@@ -34,8 +34,8 @@ Commands:
                    --blank               Scaffold a blank portable contract instead of a preset
                    --id <kebab-id>       Contract id for --blank (default: custom-doc)
                    --title <text>        Document title for --blank (default: {{repo.name}} Documentation)
-                   --out-doc <rel.md>    Output markdown path for --blank (default: docs/CUSTOM.md)
-                   --out <file>          Destination *.contract.json path (required)
+                   --out-doc <rel.md>    Output markdown path for --blank (default: ai-docs/generated/CUSTOM.md)
+                   --out <file>          Destination *.contract.json path (default: ai-docs/contracts/<preset-or-id>.contract.json)
                    --force               Overwrite destination file if it already exists
 
   lint           Validate contract schema, taxonomy compatibility, zero-ID portability, and repo leaks
@@ -176,12 +176,6 @@ function main() {
   }
 
   if (command === 'init') {
-    if (!values.out) fail('Missing required --out <file> path.');
-    const outPath = path.resolve(values.out);
-    if (fs.existsSync(outPath) && !values.force) {
-      fail(`Destination '${outPath}' already exists. Pass --force to overwrite.`);
-    }
-
     if (values.preset && values.blank) {
       fail('Choose either --preset or --blank, not both.');
     }
@@ -190,6 +184,7 @@ function main() {
     }
 
     let contractObj;
+    let defaultOutRel;
     if (values.preset) {
       const presets = loadPresets();
       const match = presets.find(
@@ -200,14 +195,21 @@ function main() {
         fail(`Unknown preset '${values.preset}'. Available presets: ${available}`);
       }
       contractObj = match.contract;
+      defaultOutRel = path.join('ai-docs', 'contracts', `${match.preset_name}.contract.json`);
     } else {
       const id = values.id || 'custom-doc';
       if (!KEBAB_REGEX.test(id)) {
         fail(`Invalid --id '${id}': must match ^[a-z][a-z0-9-]*$.`);
       }
       const title = values.title || '{{repo.name}} Documentation';
-      const outDoc = values['out-doc'] || 'docs/CUSTOM.md';
+      const outDoc = values['out-doc'] || 'ai-docs/generated/CUSTOM.md';
       contractObj = buildBlankContract({ id, title, outDoc });
+      defaultOutRel = path.join('ai-docs', 'contracts', `${id}.contract.json`);
+    }
+
+    const outPath = path.resolve(values.out || defaultOutRel);
+    if (fs.existsSync(outPath) && !values.force) {
+      fail(`Destination '${outPath}' already exists. Pass --force to overwrite.`);
     }
 
     const lint = lintContract(contractObj);

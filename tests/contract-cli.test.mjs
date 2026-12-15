@@ -33,10 +33,11 @@ function writeFiles(root, fileMap) {
   }
 }
 
-function runCli(args, expectFailure = false) {
+function runCli(args, expectFailure = false, { cwd = undefined } = {}) {
   try {
     const stdout = execFileSync(process.execPath, [CONTRACT_CLI_PATH, ...args], {
       encoding: 'utf8',
+      cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     assert.equal(expectFailure, false, `Expected CLI to fail for args: ${args.join(' ')}`);
@@ -100,6 +101,10 @@ test('1. all 5 built-in presets pass lint cleanly with v0.3 defaults and lockfil
     const contract = readJsonFile(filePath);
     assert.equal(contract.fact_index_version, '0.3');
     assert.equal(contract.output.provenance, 'lockfile_only');
+    assert.ok(
+      contract.output.default_path.startsWith('ai-docs/generated/'),
+      `Preset ${name} default_path must live under ai-docs/generated/ (got ${contract.output.default_path})`
+    );
 
     const res = runCli(['lint', '--contract', filePath]);
     assert.equal(res.ok, true, `Preset ${name} failed lint: ${JSON.stringify(res.errors)}`);
@@ -158,6 +163,26 @@ test('2. CLI list-presets and init (--preset, --blank, --force) work as expected
   const blankLint = runCli(['lint', '--contract', blankDest]);
   assert.equal(blankLint.ok, true);
   assert.equal(blankLint.default_taxonomy_compatible, true);
+
+  // Default --out places contracts under ai-docs/contracts/ and --blank --out-doc under ai-docs/generated/
+  const defaultPresetRes = runCli(['init', '--preset', 'architecture'], false, { cwd: tmp });
+  assert.equal(defaultPresetRes.ok, true);
+  assert.equal(
+    defaultPresetRes.contract_path,
+    path.join(tmp, 'ai-docs', 'contracts', 'architecture.contract.json')
+  );
+  assert.ok(fs.existsSync(defaultPresetRes.contract_path));
+
+  const defaultBlankRes = runCli(['init', '--blank', '--id', 'my-spec'], false, { cwd: tmp });
+  assert.equal(defaultBlankRes.ok, true);
+  assert.equal(
+    defaultBlankRes.contract_path,
+    path.join(tmp, 'ai-docs', 'contracts', 'my-spec.contract.json')
+  );
+  assert.equal(
+    readJsonFile(defaultBlankRes.contract_path).output.default_path,
+    'ai-docs/generated/CUSTOM.md'
+  );
 });
 
 test('3. schema & portability linter rejects forbidden selectors, embedded IDs, repo paths, invalid mode fields, and undeclared taxonomy', () => {

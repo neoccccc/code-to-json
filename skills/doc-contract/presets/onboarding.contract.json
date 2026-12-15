@@ -7,7 +7,7 @@
   "fact_index_version": "0.3",
   "output": {
     "format": "markdown",
-    "default_path": "docs/ONBOARDING.md",
+    "default_path": "ai-docs/generated/ONBOARDING.md",
     "provenance": "lockfile_only"
   },
   "requires_taxonomy": {

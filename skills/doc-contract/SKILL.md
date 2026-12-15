@@ -9,7 +9,7 @@ description: >-
 
 Author, customize, lint, and preview **portable** `*.contract.json` specifications against `fact_index.json` (`v0.3`).
 
-> **Scope:** Authors and validates `*.contract.json` specs; a separate doc-generation skill renders Markdown from them.
+> **Scope:** Authors and validates `*.contract.json` specs; use `doc-generate` to render Markdown from them.
 
 Resolve `<skill_dir>` to the directory containing this `SKILL.md` (pure Node.js `>=20`, zero dependencies).
 
@@ -22,17 +22,17 @@ If the user already named a preset, an example document, or a target outline, pr
 node <skill_dir>/scripts/contract-cli.mjs list-presets
 ```
 
-1. **Use a preset as-is** — pick one of the listed presets and write it to `<dest.contract.json>`.
+1. **Use a preset as-is** — pick one of the listed presets and write it to `ai-docs/contracts/<name>.contract.json`.
 2. **Customize a preset** — pick a preset as a starting point, then add, remove, or adjust sections.
 3. **Create a custom contract step by step** — build from scratch or generalize an existing example document.
 
 ### Step 2: Initialize & Confirm Design Decisions
-Initialize the starting contract from the chosen preset or a blank scaffold:
+Initialize the starting contract from the chosen preset or a blank scaffold (defaults `--out` to `ai-docs/contracts/<preset-or-id>.contract.json` and `--out-doc` to `ai-docs/generated/CUSTOM.md`):
 
 ```bash
-node <skill_dir>/scripts/contract-cli.mjs init --preset <name> --out <dest.contract.json>
+node <skill_dir>/scripts/contract-cli.mjs init --preset <name> [--out ai-docs/contracts/<name>.contract.json]
 # or
-node <skill_dir>/scripts/contract-cli.mjs init --blank --id <kebab-id> --title "{{repo.name}} <Title>" --out-doc docs/<NAME>.md --out <dest.contract.json>
+node <skill_dir>/scripts/contract-cli.mjs init --blank --id <kebab-id> --title "{{repo.name}} <Title>" [--out-doc ai-docs/generated/<NAME>.md] [--out ai-docs/contracts/<kebab-id>.contract.json]
 ```
 
 When **customizing a preset** or **creating step by step**, read [contract-spec.md](./references/contract-spec.md) and confirm any unspecified choices concisely with the user before writing sections:
@@ -52,7 +52,7 @@ When writing or editing sections in `<dest.contract.json>`:
 Validate schema rules, taxonomy consistency, and zero-ID/zero-path portability (pass `--source-index` whenever authoring from an example repo, and `--taxonomy` when targeting custom categories/tags):
 
 ```bash
-node <skill_dir>/scripts/contract-cli.mjs lint --contract <dest.contract.json> [--taxonomy <fact-taxonomy.json>] [--source-index <repo/fact_index.json>]
+node <skill_dir>/scripts/contract-cli.mjs lint --contract <dest.contract.json> [--taxonomy <fact-taxonomy.json>] [--source-index <repo/ai-docs/fact_index.json>]
 ```
 
 Fix every reported error and re-run until `lint` exits `0` (`"ok": true`).
@@ -61,7 +61,7 @@ Fix every reported error and re-run until `lint` exits `0` (`"ok": true`).
 When a target `fact_index.json` (`v0.3`) is available, dry-run selectors, graph expansion, `repeat_by` buckets, and taxonomy compatibility:
 
 ```bash
-node <skill_dir>/scripts/contract-cli.mjs preview --contract <dest.contract.json> --index <repo/fact_index.json> [--sibling-index <other/fact_index.json>]
+node <skill_dir>/scripts/contract-cli.mjs preview --contract <dest.contract.json> --index <repo/ai-docs/fact_index.json> [--sibling-index <other/ai-docs/fact_index.json>]
 ```
 
 **You are done only when `lint` exits `0` (`"ok": true`) and any requested `preview` exits `0` (`"ok": true`, `taxonomy_compatibility.compatible === true`).**
