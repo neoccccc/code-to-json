@@ -25,6 +25,12 @@ const IGNORED_DIRS = new Set([
   '.next',
   '.turbo',
   '.cache',
+  'vendor',
+  'out',
+  '.venv',
+  'tmp',
+  '.nyc_output',
+  'storybook-static',
 ]);
 
 const IGNORED_FILES = new Set([
@@ -139,7 +145,23 @@ const IGNORED_REL_PREFIXES = [
   '.claude/skills/',
 ];
 
-function shouldSkipPath(posixRelPath, excludedRelPath) {
+const TEST_OR_FIXTURE_DIR_REGEX =
+  /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|__snapshots__|fixtures|testdata|test|tests|e2e|cypress|playwright)\//i;
+const TEST_OR_FIXTURE_FILE_REGEX =
+  /(?:^|\/)[^/]+\.(?:test|spec|stories|story|mock|mocks|fixture|fixtures)\.[^/]+$/i;
+const GENERATED_OR_MINIFIED_REGEX = /\.(?:min|bundle)\.(?:js|mjs|cjs|css)$|\.(?:map|snap)$/i;
+
+export function isTestOrFixturePath(posixRelPath) {
+  if (!posixRelPath) return false;
+  return TEST_OR_FIXTURE_DIR_REGEX.test(posixRelPath) || TEST_OR_FIXTURE_FILE_REGEX.test(posixRelPath);
+}
+
+export function isGeneratedOrMinifiedPath(posixRelPath) {
+  if (!posixRelPath) return false;
+  return GENERATED_OR_MINIFIED_REGEX.test(posixRelPath);
+}
+
+function shouldSkipPath(posixRelPath, excludedRelPath, { includeTests = false } = {}) {
   if (!posixRelPath) return true;
   if (excludedRelPath && posixRelPath === excludedRelPath) return true;
   for (const prefix of IGNORED_REL_PREFIXES) {
@@ -151,10 +173,12 @@ function shouldSkipPath(posixRelPath, excludedRelPath) {
   for (let i = 0; i < parts.length - 1; i += 1) {
     if (IGNORED_DIRS.has(parts[i])) return true;
   }
+  if (isGeneratedOrMinifiedPath(posixRelPath)) return true;
+  if (!includeTests && isTestOrFixturePath(posixRelPath)) return true;
   return false;
 }
 
-function walkFilesystemFallback(repoRoot, excludedRelPath) {
+function walkFilesystemFallback(repoRoot, excludedRelPath, { includeTests = false } = {}) {
   const results = [];
   function walk(currentDir) {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
@@ -164,7 +188,7 @@ function walkFilesystemFallback(repoRoot, excludedRelPath) {
         walk(path.join(currentDir, entry.name));
       } else if (entry.isFile()) {
         const rel = toPosixPath(path.relative(repoRoot, path.join(currentDir, entry.name)));
-        if (!shouldSkipPath(rel, excludedRelPath)) {
+        if (!shouldSkipPath(rel, excludedRelPath, { includeTests })) {
           results.push(rel);
         }
       }
@@ -174,7 +198,7 @@ function walkFilesystemFallback(repoRoot, excludedRelPath) {
   return results.sort();
 }
 
-function listCandidateFiles(repoRoot, excludedRelPath) {
+function listCandidateFiles(repoRoot, excludedRelPath, { includeTests = false } = {}) {
   const insideGit = runGit(repoRoot, ['rev-parse', '--is-inside-work-tree']);
   if (insideGit === 'true') {
     const out = runGit(repoRoot, ['ls-files', '-co', '--exclude-standard', '-z']);
@@ -182,7 +206,7 @@ function listCandidateFiles(repoRoot, excludedRelPath) {
       return out
         .split('\0')
         .map((p) => toPosixPath(p))
-        .filter((p) => p && !shouldSkipPath(p, excludedRelPath))
+        .filter((p) => p && !shouldSkipPath(p, excludedRelPath, { includeTests }))
         .filter((p) => {
           try {
             const st = fs.lstatSync(path.join(repoRoot, p));
@@ -194,7 +218,7 @@ function listCandidateFiles(repoRoot, excludedRelPath) {
         .sort();
     }
   }
-  return walkFilesystemFallback(repoRoot, excludedRelPath);
+  return walkFilesystemFallback(repoRoot, excludedRelPath, { includeTests });
 }
 
 function extractPackageJsonMetadata(repoRoot, relFiles) {
@@ -627,7 +651,7 @@ function getSnapshotAndRepoHeader(repoRoot, relFiles, repoIdOverride = null) {
 
 export async function scanRepository(
   repoRoot,
-  { outPath = null, repoId = null, configPath = null } = {}
+  { outPath = null, repoId = null, configPath = null, includeTests = false } = {}
 ) {
   const absRoot = path.resolve(repoRoot);
   const taxonomy = resolveTaxonomy(absRoot, configPath, null);
@@ -636,7 +660,7 @@ export async function scanRepository(
       ? toPosixPath(path.relative(absRoot, path.resolve(outPath)))
       : null;
 
-  const candidateRelFiles = listCandidateFiles(absRoot, excludedRelPath);
+  const candidateRelFiles = listCandidateFiles(absRoot, excludedRelPath, { includeTests });
   const textFiles = [];
   for (const rel of candidateRelFiles) {
     const buf = fs.readFileSync(path.join(absRoot, rel));
@@ -672,6 +696,39 @@ export async function scanRepository(
         resolved_file: resolveModuleImport(item.rel, imp.source, knownRelSet, tsConfig),
       }));
 
+      // Deterministically enrich pure barrel re-export modules so agents can skip them
+      const isPureBarrel =
+        parsed.rawSymbols.length === 0 &&
+        parsed.exports.length > 0 &&
+        parsed.env_keys.length === 0 &&
+        resolvedImports.length > 0;
+
+      let barrelSummary = null;
+      let barrelDetails = null;
+      let barrelTags = [];
+      if (isPureBarrel) {
+        const rawTargets = resolvedImports.map((imp) =>
+          imp.resolved_file ? imp.resolved_file.replace(/^file:/, '') : imp.source
+        );
+        const allTargets = uniqueSorted(rawTargets.filter(Boolean));
+        const displayTargets =
+          allTargets.length > 8
+            ? [...allTargets.slice(0, 8), `+${allTargets.length - 8} more`]
+            : allTargets;
+        const targetList = displayTargets.join(', ');
+        barrelSummary = `Barrel module re-exporting symbols from ${targetList}.`;
+        barrelDetails = {
+          role: 'Module barrel re-export entrypoint.',
+          responsibilities: [`Re-exports public bindings from ${targetList}.`],
+        };
+        if (
+          taxonomy.entity_tags?.mode === 'open' ||
+          Object.prototype.hasOwnProperty.call(taxonomy.entity_tags?.values || {}, 'interface')
+        ) {
+          barrelTags = ['interface'];
+        }
+      }
+
       files.push({
         id: makeFileId(item.rel),
         path: item.rel,
@@ -681,9 +738,9 @@ export async function scanRepository(
         imports: resolvedImports,
         exports: parsed.exports,
         env_keys: parsed.env_keys,
-        tags: [],
-        summary: null,
-        details: null,
+        tags: barrelTags,
+        summary: barrelSummary,
+        details: barrelDetails,
         stale: false,
       });
     } else {
@@ -764,17 +821,22 @@ export async function scanRepository(
 export async function syncRepository(
   repoRoot,
   existingIndex,
-  { outPath = null, configPath = null } = {}
+  { outPath = null, configPath = null, includeTests = undefined } = {}
 ) {
   const absRoot = path.resolve(repoRoot);
   const oldTaxonomy = getTaxonomyFromIndex(existingIndex);
   const nextTaxonomy = resolveTaxonomy(absRoot, configPath, oldTaxonomy);
   const taxDiff = diffTaxonomies(oldTaxonomy, nextTaxonomy);
+  const effectiveIncludeTests =
+    includeTests !== undefined
+      ? Boolean(includeTests)
+      : (existingIndex.files || []).some((f) => isTestOrFixturePath(f.path));
 
   const fresh = await scanRepository(repoRoot, {
     outPath,
     repoId: existingIndex.repo?.id || null,
     configPath,
+    includeTests: effectiveIncludeTests,
   });
   fresh.taxonomy = nextTaxonomy;
 

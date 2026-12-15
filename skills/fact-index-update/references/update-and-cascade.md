@@ -30,64 +30,59 @@ Every stale fact in `fact-cli.mjs todo` carries one or more deterministic `stale
 During `sync`, modified files and symbols keep their previous `summary`, `details`, and `tags` (`existing_summary`, `existing_details`, `existing_tags` in `todo`) with `stale: true`:
 
 1. **Compare `existing_details` against AST metadata in `todo`:**
-   * **Callables (`function`, `method`, `constructor`)**: Verify `inputs` covers every current AST `params[].name`, `errors` is non-empty when AST `throws.length > 0`, `behavior` reflects current logic (`>= 2` items when `line_count >= 15` or `branches >= 2`), and `outputs` / `side_effects` match.
+   * **Callables (`function`, `method`, `constructor`)**: When `detail_tier === "full"` (or `existing_details` is present), verify `inputs` covers every current AST `params[]` name, `errors` is non-empty when AST `throws.length > 0`, `behavior` reflects current logic (`>= 2` items when `line_count >= 15` or `branches >= 2`), and `outputs` / `side_effects` match. For `"summary"`-tier unexported helpers without existing details, update `summary` and `tags` only.
    * **Types (`interface`, `type`, `enum`) & `class`**: Verify `purpose`, `fields`, `invariants`, and `state` reflect current fields/members.
-   * **Constants, variables, properties, namespaces**: Verify `purpose` reflects the exact literal, shape, or role.
+   * **Constants, variables, properties, namespaces**: When `"details"` is in `needs` (or `existing_details` is present), verify `purpose` reflects the exact literal, shape, or role.
    * **`env_keys` coverage**: Ensure every key in AST `sym.env_keys` appears inside `symbol.details`.
    * **Files**: Verify `role`, `responsibilities`, `side_effects`, and `internal_flow` match the file's current exports and control flow.
    * **Tags (`existing_tags`)**: Verify tags accurately classify the file/symbol and satisfy `tag_errors` (`[]`).
 2. **Decide `patch` action:**
-   * If `existing_summary`, every field of `existing_details`, and `existing_tags` remain completely accurate and pass `detail_errors` + `tag_errors`, you may clear staleness with `mark_fresh`.
-   * Otherwise, emit updated `file_summaries` / `file_details` / `file_tags` and/or `symbol_summaries` / `symbol_details` / `symbol_tags` via `patch`.
+   * If `existing_summary`, every field of `existing_details`, and `existing_tags` remain completely accurate and pass `detail_errors` + `tag_errors`, clear staleness with `"mark_fresh": true` (or top-level `mark_fresh`).
+   * Otherwise, emit updated `files` / `symbols` entries via `patch --partial` (legacy flat `file_*` / `symbol_*` maps are also supported).
 
 ---
 
-## 3. Full `patch` Payload Example
+## 3. Compact `patch` Payload Example
 
 ```json
 {
-  "file_summaries": {
-    "file:src/upload.js": "Handles multipart upload validation and persistence."
-  },
-  "file_details": {
+  "files": {
     "file:src/upload.js": {
-      "role": "HTTP upload handler module",
-      "responsibilities": [
-        "Defines MAX_BYTES upload size ceiling",
-        "Validates incoming upload payload sizes in handleUpload"
-      ],
-      "side_effects": ["Persists accepted upload payloads to storage"],
-      "internal_flow": "handleUpload checks payload byte length against MAX_BYTES before writing to storage."
+      "summary": "Handles multipart upload validation and persistence.",
+      "tags": ["interface", "security"],
+      "details": {
+        "role": "HTTP upload handler module",
+        "responsibilities": [
+          "Defines MAX_BYTES upload size ceiling",
+          "Validates incoming upload payload sizes in handleUpload"
+        ],
+        "side_effects": ["Persists accepted upload payloads to storage"],
+        "internal_flow": "handleUpload checks payload byte length against MAX_BYTES before writing to storage."
+      }
     }
   },
-  "file_tags": {
-    "file:src/upload.js": ["interface", "security"]
-  },
-  "symbol_summaries": {
-    "sym:src/upload.js#MAX_BYTES:constant": "Maximum permitted upload size in bytes (50MB).",
-    "sym:src/upload.js#handleUpload:function": "Validates payload against 50MB MAX_BYTES limit."
-  },
-  "symbol_details": {
+  "symbols": {
     "sym:src/upload.js#MAX_BYTES:constant": {
-      "purpose": "Defines the 50MB (52428800 bytes) payload ceiling enforced by handleUpload."
+      "summary": "Maximum permitted upload size in bytes (50MB).",
+      "tags": ["config", "security"]
     },
     "sym:src/upload.js#handleUpload:function": {
-      "purpose": "Validates and stores uploaded payloads.",
-      "behavior": [
-        "Rejects payloads exceeding MAX_BYTES (50MB)",
-        "Stores validated payload and returns upload metadata"
-      ],
-      "inputs": {
-        "req": "Incoming upload request object"
-      },
-      "outputs": "Promise resolving to stored upload descriptor",
-      "side_effects": ["Writes upload object to storage"],
-      "errors": ["Throws PayloadTooLargeError when payload exceeds MAX_BYTES"]
+      "summary": "Validates payload against 50MB MAX_BYTES limit.",
+      "tags": ["interface", "security"],
+      "details": {
+        "purpose": "Validates and stores uploaded payloads.",
+        "behavior": [
+          "Rejects payloads exceeding MAX_BYTES (50MB)",
+          "Stores validated payload and returns upload metadata"
+        ],
+        "inputs": {
+          "req": "Incoming upload request object"
+        },
+        "outputs": "Promise resolving to stored upload descriptor",
+        "side_effects": ["Writes upload object to storage"],
+        "errors": ["Throws PayloadTooLargeError when payload exceeds MAX_BYTES"]
+      }
     }
-  },
-  "symbol_tags": {
-    "sym:src/upload.js#MAX_BYTES:constant": ["config", "security"],
-    "sym:src/upload.js#handleUpload:function": ["interface", "security"]
   },
   "facts": [
     {

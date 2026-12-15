@@ -33,13 +33,68 @@ const SYMBOL_DETAIL_KEYS = new Set([
 const CALLABLE_SYMBOL_KINDS = new Set(['function', 'method', 'constructor']);
 const TYPE_LIKE_SYMBOL_KINDS = new Set(['interface', 'type', 'enum']);
 const PURPOSE_ONLY_SYMBOL_KINDS = new Set(['namespace', 'constant', 'variable', 'property']);
+const NON_CLOSURE_CONTAINER_KINDS = new Set(['class', 'namespace', 'constant', 'variable']);
+const FILE_PATCH_KEYS = new Set(['summary', 'details', 'tags', 'mark_fresh']);
+const SYMBOL_PATCH_KEYS = new Set(['summary', 'details', 'tags', 'mark_fresh']);
 
 export function fileRequiresSummary(file) {
   return !PROSE_OR_META_LANGUAGES.has(file.language || 'other');
 }
 
-export function symbolRequiresSummary(_sym) {
-  return true;
+export function buildNestedClosureSet(symbols = []) {
+  const kindByFileAndQual = new Map();
+  for (const s of symbols) {
+    if (!kindByFileAndQual.has(s.file)) {
+      kindByFileAndQual.set(s.file, new Map());
+    }
+    const fileKinds = kindByFileAndQual.get(s.file);
+    if (!fileKinds.has(s.qualified_name)) {
+      fileKinds.set(s.qualified_name, s.kind);
+    }
+  }
+
+  const nestedClosures = new Set();
+  for (const s of symbols) {
+    if (s.kind !== 'function' || !s.qualified_name.includes('.')) continue;
+    const lastDot = s.qualified_name.lastIndexOf('.');
+    const parentQual = s.qualified_name.slice(0, lastDot);
+    const parentKind = kindByFileAndQual.get(s.file)?.get(parentQual);
+    if (!NON_CLOSURE_CONTAINER_KINDS.has(parentKind)) {
+      nestedClosures.add(s.id);
+    }
+  }
+  return nestedClosures;
+}
+
+export function getSymbolEnrichmentTier(sym, nestedClosureSet = null) {
+  if (nestedClosureSet?.has(sym.id)) {
+    return 'ast_only';
+  }
+  if (!sym.exported && PURPOSE_ONLY_SYMBOL_KINDS.has(sym.kind)) {
+    return (sym.env_keys || []).length > 0 ? 'full' : 'ast_only';
+  }
+  if (sym.exported && PURPOSE_ONLY_SYMBOL_KINDS.has(sym.kind)) {
+    if ((sym.env_keys || []).length > 0) return 'full';
+    if (sym.value !== null && sym.value !== undefined) return 'summary';
+    return 'full';
+  }
+  if (TYPE_LIKE_SYMBOL_KINDS.has(sym.kind) || sym.kind === 'class') {
+    return 'full';
+  }
+  if (CALLABLE_SYMBOL_KINDS.has(sym.kind)) {
+    return sym.exported || (sym.throws || []).length > 0 || (sym.env_keys || []).length > 0
+      ? 'full'
+      : 'summary';
+  }
+  return 'summary';
+}
+
+export function symbolRequiresSummary(sym, nestedClosureSet = null) {
+  return getSymbolEnrichmentTier(sym, nestedClosureSet) !== 'ast_only';
+}
+
+export function symbolRequiresDetails(sym, nestedClosureSet = null) {
+  return getSymbolEnrichmentTier(sym, nestedClosureSet) === 'full';
 }
 
 function isPlainObject(val) {
@@ -295,13 +350,14 @@ export function computeCompletenessGaps(index) {
   const files = index.files || [];
   const symbols = index.symbols || [];
   const facts = index.facts || [];
+  const nestedClosureSet = buildNestedClosureSet(symbols);
 
   const unsummarizedFiles = files.filter(
     (f) => fileRequiresSummary(f) && (!f.summary || !f.summary.trim())
   );
 
   const undocumentedSymbols = symbols.filter(
-    (s) => symbolRequiresSummary(s) && (!s.summary || !s.summary.trim())
+    (s) => symbolRequiresSummary(s, nestedClosureSet) && (!s.summary || !s.summary.trim())
   );
 
   const undetailedFiles = files.filter(
@@ -309,7 +365,9 @@ export function computeCompletenessGaps(index) {
   );
 
   const undetailedSymbols = symbols.filter(
-    (s) => symbolRequiresSummary(s) && (!s.details || validateSymbolDetails(s, s.details).length > 0)
+    (s) =>
+      (symbolRequiresDetails(s, nestedClosureSet) && !s.details) ||
+      (s.details !== null && s.details !== undefined && validateSymbolDetails(s, s.details).length > 0)
   );
 
   const untaggedFiles = files.filter(
@@ -321,7 +379,7 @@ export function computeCompletenessGaps(index) {
 
   const untaggedSymbols = symbols.filter(
     (s) =>
-      symbolRequiresSummary(s) &&
+      symbolRequiresSummary(s, nestedClosureSet) &&
       taxonomy.entity_tags?.required_on_symbols &&
       validateEntityTags(s.id, s.tags || [], taxonomy, { required: true }).length > 0
   );
@@ -442,21 +500,35 @@ export function validateFactDataByCategory(factId, category, data, taxonomy = nu
  * requiring the agent to rewrite the whole file.
  *
  * Supported patch keys:
- * - `file_summaries`: `{ "file:src/a.js": "Summary..." }`
- * - `file_details`: `{ "file:src/a.js": { role, responsibilities, ... } }`
- * - `file_tags`: `{ "file:src/a.js": ["domain", "interface"] }`
- * - `symbol_summaries`: `{ "sym:src/a.js#fn:function": "Summary..." }`
- * - `symbol_details`: `{ "sym:src/a.js#fn:function": { purpose/behavior, ... } }`
- * - `symbol_tags`: `{ "sym:src/a.js#fn:function": ["domain"] }`
+ * - Compact per-entity maps:
+ *   - `files`: `{ "file:src/a.js": { summary?, details?, tags?, mark_fresh? } }`
+ *   - `symbols`: `{ "sym:src/a.js#fn:function": { summary?, details?, tags?, mark_fresh? } }`
+ * - Legacy flat maps (also supported):
+ *   - `file_summaries`, `file_details`, `file_tags`
+ *   - `symbol_summaries`, `symbol_details`, `symbol_tags`
  * - `facts`: `[ { id, category, tags?, statement, data, sources, links? } ]` (upserts by `id`, preserving manual links unless `links` explicitly passed)
  * - `delete_facts`: `[ "fact:..." ]`
  * - `add_links`: `[ { fact_id, repo, target_id, relation, origin?: "manual" } ]`
  * - `mark_fresh`: `[ "file:...", "sym:...", "fact:..." ]`
  */
-export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } = {}) {
+export function applyPatch(
+  existingIndex,
+  patch,
+  { allowOverwriteFacts = true, partial = false } = {}
+) {
   const index = structuredClone(existingIndex);
   const taxonomy = getTaxonomyFromIndex(index);
   const errors = [];
+
+  if (!isPlainObject(patch)) {
+    return {
+      ok: false,
+      partial_applied: false,
+      applied: { files: 0, symbols: 0, facts: 0, deleted_facts: 0, links: 0, marked_fresh: 0 },
+      errors: ['Patch payload must be a JSON object.'],
+      index: existingIndex,
+    };
+  }
 
   const fileMap = new Map((index.files || []).map((f) => [f.id, f]));
   const symbolMap = new Map((index.symbols || []).map((s) => [s.id, s]));
@@ -466,82 +538,181 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
   );
   const changedOrDeletedFactIds = new Set();
   const explicitlyReviewedFactIds = new Set();
+  const upsertedFactIds = new Set();
+  const prevFactsBeforeUpsert = new Map();
+
+  const erroredFileIds = new Set();
+  const erroredSymbolIds = new Set();
+  const touchedFileIds = new Set();
+  const touchedSymbolIds = new Set();
+  let deletedFactsCount = 0;
+  let addedLinksCount = 0;
+  let markedFreshCount = 0;
+
+  // Normalize compact `patch.files` and `patch.symbols` alongside legacy flat maps
+  const fileSummaries = { ...(isPlainObject(patch.file_summaries) ? patch.file_summaries : {}) };
+  const fileDetails = { ...(isPlainObject(patch.file_details) ? patch.file_details : {}) };
+  const fileTags = { ...(isPlainObject(patch.file_tags) ? patch.file_tags : {}) };
+  const symbolSummaries = {
+    ...(isPlainObject(patch.symbol_summaries) ? patch.symbol_summaries : {}),
+  };
+  const symbolDetails = { ...(isPlainObject(patch.symbol_details) ? patch.symbol_details : {}) };
+  const symbolTags = { ...(isPlainObject(patch.symbol_tags) ? patch.symbol_tags : {}) };
+  const markFreshList = [...(Array.isArray(patch.mark_fresh) ? patch.mark_fresh : [])];
+
+  if (patch.files !== undefined) {
+    if (!isPlainObject(patch.files)) {
+      errors.push('patch.files must be a plain object.');
+    } else {
+      for (const [fileId, entry] of Object.entries(patch.files)) {
+        if (!isPlainObject(entry)) {
+          errors.push(`${fileId}: patch.files entry must be a plain object.`);
+          erroredFileIds.add(fileId);
+          continue;
+        }
+        let hasBadKey = false;
+        for (const key of Object.keys(entry)) {
+          if (!FILE_PATCH_KEYS.has(key)) {
+            errors.push(`${fileId}: unknown key '${key}' in patch.files entry.`);
+            erroredFileIds.add(fileId);
+            hasBadKey = true;
+          }
+        }
+        if (hasBadKey) continue;
+        if (entry.summary !== undefined) fileSummaries[fileId] = entry.summary;
+        if (entry.details !== undefined) fileDetails[fileId] = entry.details;
+        if (entry.tags !== undefined) fileTags[fileId] = entry.tags;
+        if (entry.mark_fresh !== undefined) {
+          if (typeof entry.mark_fresh !== 'boolean') {
+            errors.push(`${fileId}: patch.files mark_fresh must be a boolean.`);
+            erroredFileIds.add(fileId);
+          } else if (entry.mark_fresh) {
+            markFreshList.push(fileId);
+          }
+        }
+      }
+    }
+  }
+
+  if (patch.symbols !== undefined) {
+    if (!isPlainObject(patch.symbols)) {
+      errors.push('patch.symbols must be a plain object.');
+    } else {
+      for (const [symId, entry] of Object.entries(patch.symbols)) {
+        if (!isPlainObject(entry)) {
+          errors.push(`${symId}: patch.symbols entry must be a plain object.`);
+          erroredSymbolIds.add(symId);
+          continue;
+        }
+        let hasBadKey = false;
+        for (const key of Object.keys(entry)) {
+          if (!SYMBOL_PATCH_KEYS.has(key)) {
+            errors.push(`${symId}: unknown key '${key}' in patch.symbols entry.`);
+            erroredSymbolIds.add(symId);
+            hasBadKey = true;
+          }
+        }
+        if (hasBadKey) continue;
+        if (entry.summary !== undefined) symbolSummaries[symId] = entry.summary;
+        if (entry.details !== undefined) symbolDetails[symId] = entry.details;
+        if (entry.tags !== undefined) symbolTags[symId] = entry.tags;
+        if (entry.mark_fresh !== undefined) {
+          if (typeof entry.mark_fresh !== 'boolean') {
+            errors.push(`${symId}: patch.symbols mark_fresh must be a boolean.`);
+            erroredSymbolIds.add(symId);
+          } else if (entry.mark_fresh) {
+            markFreshList.push(symId);
+          }
+        }
+      }
+    }
+  }
 
   // 1. Delete obsolete facts first
   for (const delId of patch.delete_facts || []) {
     if (factMap.has(delId)) {
       factMap.delete(delId);
       changedOrDeletedFactIds.add(delId);
+      deletedFactsCount += 1;
     }
   }
 
   // 2. File summaries
-  for (const [fileId, summary] of Object.entries(patch.file_summaries || {})) {
+  for (const [fileId, summary] of Object.entries(fileSummaries)) {
     const file = fileMap.get(fileId);
     if (!file) {
       errors.push(`Unknown file ID in file_summaries: '${fileId}'`);
+      erroredFileIds.add(fileId);
       continue;
     }
     if (!isNonEmptyString(summary)) {
       errors.push(`${fileId}: file_summaries entry must be a non-empty string.`);
+      erroredFileIds.add(fileId);
       continue;
     }
     file.summary = summary;
-    file.stale = false;
+    touchedFileIds.add(fileId);
   }
 
   // 3. Symbol summaries
-  for (const [symId, summary] of Object.entries(patch.symbol_summaries || {})) {
+  for (const [symId, summary] of Object.entries(symbolSummaries)) {
     const sym = symbolMap.get(symId);
     if (!sym) {
       errors.push(`Unknown symbol ID in symbol_summaries: '${symId}'`);
+      erroredSymbolIds.add(symId);
       continue;
     }
     if (!isNonEmptyString(summary)) {
       errors.push(`${symId}: symbol_summaries entry must be a non-empty string.`);
+      erroredSymbolIds.add(symId);
       continue;
     }
     sym.summary = summary;
-    sym.stale = false;
+    touchedSymbolIds.add(symId);
   }
 
   // 3b. File details
-  for (const [fileId, detailsObj] of Object.entries(patch.file_details || {})) {
+  for (const [fileId, detailsObj] of Object.entries(fileDetails)) {
     const file = fileMap.get(fileId);
     if (!file) {
       errors.push(`Unknown file ID in file_details: '${fileId}'`);
+      erroredFileIds.add(fileId);
       continue;
     }
     const detailErrors = validateFileDetails(file, detailsObj);
     if (detailErrors.length > 0) {
       errors.push(...detailErrors);
+      erroredFileIds.add(fileId);
       continue;
     }
     file.details = detailsObj;
-    file.stale = false;
+    touchedFileIds.add(fileId);
   }
 
   // 3c. Symbol details
-  for (const [symId, detailsObj] of Object.entries(patch.symbol_details || {})) {
+  for (const [symId, detailsObj] of Object.entries(symbolDetails)) {
     const sym = symbolMap.get(symId);
     if (!sym) {
       errors.push(`Unknown symbol ID in symbol_details: '${symId}'`);
+      erroredSymbolIds.add(symId);
       continue;
     }
     const detailErrors = validateSymbolDetails(sym, detailsObj);
     if (detailErrors.length > 0) {
       errors.push(...detailErrors);
+      erroredSymbolIds.add(symId);
       continue;
     }
     sym.details = detailsObj;
-    sym.stale = false;
+    touchedSymbolIds.add(symId);
   }
 
   // 3d. File tags
-  for (const [fileId, tags] of Object.entries(patch.file_tags || {})) {
+  for (const [fileId, tags] of Object.entries(fileTags)) {
     const file = fileMap.get(fileId);
     if (!file) {
       errors.push(`Unknown file ID in file_tags: '${fileId}'`);
+      erroredFileIds.add(fileId);
       continue;
     }
     const tagErrors = validateEntityTags(fileId, tags, taxonomy, {
@@ -549,17 +720,19 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
     });
     if (tagErrors.length > 0) {
       errors.push(...tagErrors);
+      erroredFileIds.add(fileId);
       continue;
     }
     file.tags = uniqueSorted(tags);
-    file.stale = false;
+    touchedFileIds.add(fileId);
   }
 
   // 3e. Symbol tags
-  for (const [symId, tags] of Object.entries(patch.symbol_tags || {})) {
+  for (const [symId, tags] of Object.entries(symbolTags)) {
     const sym = symbolMap.get(symId);
     if (!sym) {
       errors.push(`Unknown symbol ID in symbol_tags: '${symId}'`);
+      erroredSymbolIds.add(symId);
       continue;
     }
     const tagErrors = validateEntityTags(symId, tags, taxonomy, {
@@ -567,10 +740,23 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
     });
     if (tagErrors.length > 0) {
       errors.push(...tagErrors);
+      erroredSymbolIds.add(symId);
       continue;
     }
     sym.tags = uniqueSorted(tags);
-    sym.stale = false;
+    touchedSymbolIds.add(symId);
+  }
+
+  // Clear staleness only for files/symbols without validation errors
+  for (const fileId of touchedFileIds) {
+    if (!erroredFileIds.has(fileId)) {
+      fileMap.get(fileId).stale = false;
+    }
+  }
+  for (const symId of touchedSymbolIds) {
+    if (!erroredSymbolIds.has(symId)) {
+      symbolMap.get(symId).stale = false;
+    }
   }
 
   // 4. Upsert facts
@@ -697,6 +883,13 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
     }
     if (linkErr) continue;
 
+    if (!prevFactsBeforeUpsert.has(incoming.id)) {
+      prevFactsBeforeUpsert.set(
+        incoming.id,
+        factMap.has(incoming.id) ? structuredClone(factMap.get(incoming.id)) : undefined
+      );
+    }
+
     const existing = factMap.get(incoming.id);
     const preservedLinks = existing ? existing.links || [] : [];
     const mergedLinks = incoming.links !== undefined ? incoming.links : preservedLinks;
@@ -719,6 +912,7 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
       changedOrDeletedFactIds.add(incoming.id);
     }
     explicitlyReviewedFactIds.add(incoming.id);
+    upsertedFactIds.add(incoming.id);
     factMap.set(incoming.id, nextFact);
   }
 
@@ -763,48 +957,95 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
       origin: linkItem.origin || 'manual',
       target_hash: linkItem.target_hash ?? null,
     });
+    addedLinksCount += 1;
   }
 
   // 6. Explicit mark_fresh
-  for (const id of patch.mark_fresh || []) {
+  for (const id of markFreshList) {
     if (fileMap.has(id)) {
-      fileMap.get(id).stale = false;
+      if (!erroredFileIds.has(id)) {
+        fileMap.get(id).stale = false;
+        markedFreshCount += 1;
+      }
     } else if (symbolMap.has(id)) {
-      symbolMap.get(id).stale = false;
+      if (!erroredSymbolIds.has(id)) {
+        symbolMap.get(id).stale = false;
+        markedFreshCount += 1;
+      }
     } else if (factMap.has(id)) {
       const f = factMap.get(id);
       f.stale = false;
       f.stale_reason = null;
       explicitlyReviewedFactIds.add(id);
+      markedFreshCount += 1;
     } else {
       errors.push(`Unknown ID in mark_fresh: '${id}'`);
     }
   }
 
   // 7. Validate embedded `file:`, `sym:`, `fact:` references inside `fact.data` across upserted facts
+  const badFactIds = new Set();
   for (const factId of explicitlyReviewedFactIds) {
     const f = factMap.get(factId);
     if (!f) continue;
     const embedded = extractEmbeddedIdsFromData(f.data);
+    let hasMissingRef = false;
     for (const fRef of embedded.files) {
       if (!fileMap.has(fRef)) {
         errors.push(`${f.id}: fact.data references unknown file '${fRef}'.`);
+        hasMissingRef = true;
       }
     }
     for (const sRef of embedded.symbols) {
       if (!symbolMap.has(sRef)) {
         errors.push(`${f.id}: fact.data references unknown symbol '${sRef}'.`);
+        hasMissingRef = true;
       }
     }
     for (const factRef of embedded.facts) {
       if (!factMap.has(factRef)) {
         errors.push(`${f.id}: fact.data references unknown fact '${factRef}'.`);
+        hasMissingRef = true;
       }
+    }
+    if (hasMissingRef) {
+      badFactIds.add(factId);
     }
   }
 
-  if (errors.length > 0) {
-    return { ok: false, errors, index: existingIndex };
+  if (partial && badFactIds.size > 0) {
+    for (const badId of badFactIds) {
+      if (prevFactsBeforeUpsert.has(badId)) {
+        const prev = prevFactsBeforeUpsert.get(badId);
+        if (prev === undefined) {
+          factMap.delete(badId);
+        } else {
+          factMap.set(badId, prev);
+        }
+      }
+      changedOrDeletedFactIds.delete(badId);
+      explicitlyReviewedFactIds.delete(badId);
+      upsertedFactIds.delete(badId);
+    }
+  }
+
+  const applied = {
+    files: [...touchedFileIds].filter((id) => !erroredFileIds.has(id)).length,
+    symbols: [...touchedSymbolIds].filter((id) => !erroredSymbolIds.has(id)).length,
+    facts: upsertedFactIds.size,
+    deleted_facts: deletedFactsCount,
+    links: addedLinksCount,
+    marked_fresh: markedFreshCount,
+  };
+
+  if (errors.length > 0 && !partial) {
+    return {
+      ok: false,
+      partial_applied: false,
+      applied: { files: 0, symbols: 0, facts: 0, deleted_facts: 0, links: 0, marked_fresh: 0 },
+      errors,
+      index: existingIndex,
+    };
   }
 
   // 8. Deterministic cascade safety net: if Fact A was deleted or changed its `{statement, data}`,
@@ -847,7 +1088,13 @@ export function applyPatch(existingIndex, patch, { allowOverwriteFacts = true } 
   }
 
   index.facts = [...factMap.values()];
-  return { ok: true, errors: [], index: canonicalizeIndex(index) };
+  return {
+    ok: errors.length === 0,
+    partial_applied: partial && errors.length > 0,
+    applied,
+    errors,
+    index: canonicalizeIndex(index),
+  };
 }
 
 export function validateIndex(
@@ -902,6 +1149,7 @@ export function validateIndex(
   }
 
   const symbolMap = new Map();
+  const nestedClosureSet = buildNestedClosureSet(index.symbols || []);
   for (const sym of index.symbols || []) {
     if (!sym.id?.startsWith('sym:')) {
       errors.push(`Invalid symbol ID '${sym.id}'.`);
@@ -936,7 +1184,7 @@ export function validateIndex(
       errors.push(...validateEntityTags(sym.id, sym.tags, taxonomy, { required: false }));
     }
 
-    if (strict && sym.stale) {
+    if (strict && sym.stale && (symbolRequiresSummary(sym, nestedClosureSet) || sym.summary || sym.details)) {
       errors.push(`Stale symbol in strict mode: '${sym.id}'.`);
     }
   }

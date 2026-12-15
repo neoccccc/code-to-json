@@ -7,8 +7,11 @@ import {
   uniqueSorted,
 } from './canonical.mjs';
 import {
+  buildNestedClosureSet,
   computeCompletenessGaps,
   fileRequiresSummary,
+  getSymbolEnrichmentTier,
+  symbolRequiresDetails,
   symbolRequiresSummary,
   validateEntityTags,
   validateFileDetails,
@@ -291,6 +294,7 @@ export function buildStatus(index) {
   const categoryNames = getFactCategoryNames(taxonomy);
   const files = index.files || [];
   const symbols = index.symbols || [];
+  const nestedClosureSet = buildNestedClosureSet(symbols);
 
   const filesTotal = files.length;
   const filesSummarized = files.filter((f) => Boolean(f.summary && f.summary.trim())).length;
@@ -306,15 +310,19 @@ export function buildStatus(index) {
   const filesStale = files.filter((f) => f.stale).length;
 
   const symbolsTotal = symbols.length;
+  const tiers = { full: 0, summary: 0, ast_only: 0 };
+  for (const s of symbols) {
+    tiers[getSymbolEnrichmentTier(s, nestedClosureSet)] += 1;
+  }
   const symbolsDocumented = symbols.filter((s) =>
-    Boolean((s.summary && s.summary.trim()) || !symbolRequiresSummary(s))
+    Boolean((s.summary && s.summary.trim()) || !symbolRequiresSummary(s, nestedClosureSet))
   ).length;
   const symbolsDetailed = symbols.filter((s) =>
     Boolean(s.details && validateSymbolDetails(s, s.details).length === 0)
   ).length;
   const symbolsTagged = symbols.filter(
     (s) =>
-      !symbolRequiresSummary(s) ||
+      !symbolRequiresSummary(s, nestedClosureSet) ||
       !taxonomy.entity_tags?.required_on_symbols ||
       validateEntityTags(s.id, s.tags || [], taxonomy, { required: true }).length === 0
   ).length;
@@ -358,6 +366,7 @@ export function buildStatus(index) {
     },
     symbols: {
       total: symbolsTotal,
+      tiers,
       documented: symbolsDocumented,
       undocumented_required: gaps.undocumentedSymbols.length,
       detailed: symbolsDetailed,
@@ -378,9 +387,324 @@ export function buildStatus(index) {
   };
 }
 
-export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {}) {
+export function parseShardSpec(shardStr) {
+  if (typeof shardStr !== 'string') {
+    throw new Error(`Invalid shard '${shardStr}'. Expected '<k>/<N>' (e.g. '1/4').`);
+  }
+  const match = shardStr.trim().match(/^(\d+)\/(\d+)$/);
+  if (!match) {
+    throw new Error(`Invalid shard '${shardStr}'. Expected '<k>/<N>' (e.g. '1/4').`);
+  }
+  const index = Number.parseInt(match[1], 10);
+  const total = Number.parseInt(match[2], 10);
+  if (total < 1 || index < 1 || index > total) {
+    throw new Error(`Invalid shard '${shardStr}'. Must satisfy 1 <= k <= N and N >= 1.`);
+  }
+  return { index, total, label: `${index}/${total}` };
+}
+
+function collectAttentionState(index, { dir = null } = {}) {
   const taxonomy = getTaxonomyFromIndex(index);
+  const symbols = index.symbols || [];
+  const nestedClosureSet = buildNestedClosureSet(symbols);
+  const gaps = computeCompletenessGaps(index);
+
+  const normDirPrefix = dir ? dir.replace(/^\.\//, '').replace(/\/+$/, '') : null;
+  const matchesDir = (relPath) => {
+    if (!normDirPrefix) return true;
+    return relPath === normDirPrefix || relPath.startsWith(`${normDirPrefix}/`);
+  };
+
+  const symbolsByFileId = new Map();
+  for (const s of symbols) {
+    const relPath = s.file.replace(/^file:/, '');
+    if (!matchesDir(relPath)) continue;
+
+    const tier = getSymbolEnrichmentTier(s, nestedClosureSet);
+    const requiresSummary = tier !== 'ast_only';
+    const requiresDetails = tier === 'full';
+
+    const needsSummary = requiresSummary && (!s.summary || !s.summary.trim());
+    const detailErrors =
+      s.details !== null && s.details !== undefined ? validateSymbolDetails(s, s.details) : [];
+    const needsDetails = (requiresDetails && !s.details) || detailErrors.length > 0;
+    const symTagsRequired = requiresSummary && Boolean(taxonomy.entity_tags?.required_on_symbols);
+    const tagErrors = validateEntityTags(s.id, s.tags || [], taxonomy, {
+      required: symTagsRequired,
+    });
+    const needsTags = symTagsRequired && tagErrors.length > 0;
+    const isActionableStale = Boolean(s.stale) && (requiresSummary || Boolean(s.summary) || Boolean(s.details));
+
+    if (!(isActionableStale || needsSummary || needsDetails || needsTags)) continue;
+
+    const needs = [];
+    if (needsSummary) needs.push('summary');
+    if (needsDetails) needs.push('details');
+    if (needsTags) needs.push('tags');
+
+    if (!symbolsByFileId.has(s.file)) symbolsByFileId.set(s.file, []);
+    const symEntry = {
+      id: s.id,
+      kind: s.kind,
+      exported: Boolean(s.exported),
+      lines: s.lines,
+      line_count: s.lines[1] - s.lines[0] + 1,
+      detail_tier: tier,
+      needs,
+      signature: s.signature,
+    };
+    if (s.stale) symEntry.stale = true;
+    if ((tier === 'full' || s.stale) && (s.params || []).length > 0) {
+      symEntry.params = s.params.map((p) => p.name);
+    }
+    if (s.return_type) symEntry.return_type = s.return_type;
+    if (s.async) symEntry.async = true;
+    if (s.generator) symEntry.generator = true;
+    if ((s.throws || []).length > 0) symEntry.throws = s.throws;
+    if ((s.env_keys || []).length > 0) symEntry.env_keys = s.env_keys;
+    if ((s.branches || 0) > 0) symEntry.branches = s.branches;
+    if (detailErrors.length > 0) symEntry.detail_errors = detailErrors;
+    if (tagErrors.length > 0) symEntry.tag_errors = tagErrors;
+    if (s.stale) {
+      symEntry.existing_summary = s.summary ?? null;
+      symEntry.existing_details = s.details ?? null;
+      symEntry.existing_tags = s.tags || [];
+    }
+    symbolsByFileId.get(s.file).push(symEntry);
+  }
+
+  const uncoveredSchemaFileSet = new Set(gaps.uncoveredSchemaFiles.map((f) => f.id));
+  const fileMetaById = new Map();
+
+  const filesNeedingAttention = (index.files || []).filter((f) => {
+    if (!matchesDir(f.path)) return false;
+    const needsFileSummary = fileRequiresSummary(f) && (!f.summary || !f.summary.trim());
+    const fileDetailErrors =
+      f.details !== null && f.details !== undefined ? validateFileDetails(f, f.details) : [];
+    const needsFileDetails = fileRequiresSummary(f) && (!f.details || fileDetailErrors.length > 0);
+    const fileTagsRequired =
+      fileRequiresSummary(f) && Boolean(taxonomy.entity_tags?.required_on_files);
+    const fileTagErrors = validateEntityTags(f.id, f.tags || [], taxonomy, {
+      required: fileTagsRequired,
+    });
+    const needsFileTags = fileTagsRequired && fileTagErrors.length > 0;
+    const needsAttention =
+      f.stale ||
+      needsFileSummary ||
+      needsFileDetails ||
+      needsFileTags ||
+      symbolsByFileId.has(f.id) ||
+      uncoveredSchemaFileSet.has(f.id);
+    if (needsAttention) {
+      fileMetaById.set(f.id, {
+        needsFileSummary,
+        needsFileDetails,
+        fileDetailErrors,
+        needsFileTags,
+        fileTagErrors,
+      });
+    }
+    return needsAttention;
+  });
+
+  return {
+    taxonomy,
+    nestedClosureSet,
+    gaps,
+    symbolsByFileId,
+    uncoveredSchemaFileSet,
+    fileMetaById,
+    filesNeedingAttention,
+  };
+}
+
+export function computeShardAssignments(
+  filesNeedingAttention,
+  symbolsByFileId,
+  fileMetaById,
+  shardCount
+) {
+  const count = Math.max(1, shardCount);
+  const buckets = Array.from({ length: count }, (_, idx) => ({
+    shardIndex: idx + 1,
+    shard: `${idx + 1}/${count}`,
+    files: [],
+    weight: 0,
+    lines: 0,
+    full_symbols: 0,
+    summary_symbols: 0,
+    dirsSet: new Set(),
+  }));
+
+  if (filesNeedingAttention.length === 0) {
+    return buckets.map(({ dirsSet: _d, ...rest }) => ({ ...rest, dirs: [] }));
+  }
+
+  const byDir = new Map();
+  let totalWeight = 0;
+
+  for (const f of filesNeedingAttention) {
+    const syms = symbolsByFileId.get(f.id) || [];
+    const meta = fileMetaById.get(f.id) || {};
+    let fullSyms = 0;
+    let summarySyms = 0;
+    for (const s of syms) {
+      if (s.detail_tier === 'full') fullSyms += 1;
+      else summarySyms += 1;
+    }
+    const lines = f.lines || 0;
+    const weight = lines + 20 * fullSyms + 6 * summarySyms + (meta.needsFileDetails ? 25 : 0) + 10;
+    totalWeight += weight;
+
+    const dir = path.posix.dirname(f.path);
+    if (!byDir.has(dir)) byDir.set(dir, []);
+    byDir.get(dir).push({ file: f, weight, lines, fullSyms, summarySyms, dir });
+  }
+
+  const targetWeight = totalWeight / count;
+  const units = [];
+
+  for (const dir of [...byDir.keys()].sort(compareStrings)) {
+    const items = byDir.get(dir);
+    const dirWeight = items.reduce((acc, item) => acc + item.weight, 0);
+    if (dirWeight > targetWeight * 1.1 && items.length > 1) {
+      for (const item of items) {
+        units.push({
+          items: [item],
+          weight: item.weight,
+          firstPath: item.file.path,
+        });
+      }
+    } else {
+      units.push({
+        items,
+        weight: dirWeight,
+        firstPath: items[0].file.path,
+      });
+    }
+  }
+
+  units.sort((a, b) => b.weight - a.weight || compareStrings(a.firstPath, b.firstPath));
+
+  for (const unit of units) {
+    let bestBucket = buckets[0];
+    for (let i = 1; i < buckets.length; i += 1) {
+      if (buckets[i].weight < bestBucket.weight) {
+        bestBucket = buckets[i];
+      }
+    }
+    for (const item of unit.items) {
+      bestBucket.files.push(item.file);
+      bestBucket.weight += item.weight;
+      bestBucket.lines += item.lines;
+      bestBucket.full_symbols += item.fullSyms;
+      bestBucket.summary_symbols += item.summarySyms;
+      bestBucket.dirsSet.add(item.dir);
+    }
+  }
+
+  return buckets.map(({ dirsSet, files, ...rest }) => ({
+    ...rest,
+    files: [...files].sort((a, b) => compareStrings(a.id, b.id)),
+    dirs: [...dirsSet].sort(compareStrings),
+  }));
+}
+
+export function buildPlan(index, { shards = null } = {}) {
+  if (shards !== null && shards !== undefined) {
+    if (!Number.isInteger(shards) || shards < 1) {
+      throw new Error(`Invalid shards count '${shards}'. Expected a positive integer.`);
+    }
+  }
+
+  const {
+    taxonomy,
+    nestedClosureSet,
+    gaps,
+    symbolsByFileId,
+    fileMetaById,
+    filesNeedingAttention,
+  } = collectAttentionState(index);
+
+  const totalFiles = filesNeedingAttention.length;
+  const totalLines = filesNeedingAttention.reduce((acc, f) => acc + (f.lines || 0), 0);
+
+  let shardCount;
+  if (shards !== null && shards !== undefined) {
+    shardCount = shards;
+  } else if (totalFiles <= 20) {
+    shardCount = 1;
+  } else if (totalFiles <= 60) {
+    shardCount = Math.min(3, Math.max(2, Math.ceil(totalFiles / 20)));
+  } else if (totalFiles <= 150) {
+    shardCount = 4;
+  } else {
+    shardCount = Math.min(8, Math.ceil(totalFiles / 35));
+  }
+  shardCount = Math.max(1, Math.min(shardCount, Math.max(1, totalFiles)));
+
+  const assignments = computeShardAssignments(
+    filesNeedingAttention,
+    symbolsByFileId,
+    fileMetaById,
+    shardCount
+  );
+
+  const tiers = { full: 0, summary: 0, ast_only: 0 };
+  for (const s of index.symbols || []) {
+    tiers[getSymbolEnrichmentTier(s, nestedClosureSet)] += 1;
+  }
+
+  return {
+    recommended_shards: shardCount,
+    total_files: totalFiles,
+    total_lines: totalLines,
+    symbols: tiers,
+    shards: assignments.map((s) => ({
+      shard: s.shard,
+      files_count: s.files.length,
+      lines: s.lines,
+      full_symbols: s.full_symbols,
+      summary_symbols: s.summary_symbols,
+      weight: s.weight,
+      dirs: s.dirs,
+    })),
+    repo_wide_gaps: {
+      uncovered_env_keys: gaps.uncoveredEnvKeys,
+      uncovered_scripts: gaps.uncoveredScripts,
+      uncovered_schema_files: gaps.uncoveredSchemaFiles,
+    },
+    taxonomy: {
+      source: taxonomy.source,
+      hash: taxonomy.hash,
+      fact_categories: taxonomy.fact_categories,
+      entity_tags: taxonomy.entity_tags,
+    },
+  };
+}
+
+export function buildTodo(
+  index,
+  {
+    limit = 25,
+    maxLines = 3000,
+    dir = null,
+    shard = null,
+    offset = 0,
+    all = false,
+    includeTaxonomy = true,
+  } = {}
+) {
+  const {
+    taxonomy,
+    gaps,
+    symbolsByFileId,
+    uncoveredSchemaFileSet,
+    fileMetaById,
+    filesNeedingAttention: allDirFiles,
+  } = collectAttentionState(index, { dir });
   const categoryNames = getFactCategoryNames(taxonomy);
+
   const staleFactList = (index.facts || []).filter((f) => f.stale);
   const staleFactSet = new Set(staleFactList.map((f) => f.id));
   const staleDepsByFact = new Map();
@@ -415,100 +739,29 @@ export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {
     }))
     .sort((a, b) => a.dependency_depth - b.dependency_depth || compareStrings(a.id, b.id));
 
-  const gaps = computeCompletenessGaps(index);
-  const normDirPrefix = dir ? dir.replace(/^\.\//, '').replace(/\/+$/, '') : null;
-  const matchesDir = (relPath) => {
-    if (!normDirPrefix) return true;
-    return relPath === normDirPrefix || relPath.startsWith(`${normDirPrefix}/`);
-  };
-
-  const symbolsByFileId = new Map();
-  for (const s of index.symbols || []) {
-    const relPath = s.file.replace(/^file:/, '');
-    if (!matchesDir(relPath)) continue;
-    const needsSummary = symbolRequiresSummary(s) && (!s.summary || !s.summary.trim());
-    const detailErrors =
-      s.details !== null && s.details !== undefined ? validateSymbolDetails(s, s.details) : [];
-    const needsDetails = symbolRequiresSummary(s) && (!s.details || detailErrors.length > 0);
-    const symTagsRequired =
-      symbolRequiresSummary(s) && Boolean(taxonomy.entity_tags?.required_on_symbols);
-    const tagErrors = validateEntityTags(s.id, s.tags || [], taxonomy, {
-      required: symTagsRequired,
-    });
-    const needsTags = symTagsRequired && tagErrors.length > 0;
-    if (!(s.stale || needsSummary || needsDetails || needsTags)) continue;
-
-    if (!symbolsByFileId.has(s.file)) symbolsByFileId.set(s.file, []);
-    const symEntry = {
-      id: s.id,
-      kind: s.kind,
-      exported: s.exported,
-      lines: s.lines,
-      line_count: s.lines[1] - s.lines[0] + 1,
-      stale: s.stale,
-      signature: s.signature,
-      needs_summary: needsSummary,
-      needs_details: needsDetails,
-      detail_errors: detailErrors,
-      needs_tags: needsTags,
-      tag_errors: tagErrors,
-      params: s.params || [],
-      return_type: s.return_type ?? null,
-      async: Boolean(s.async),
-      generator: Boolean(s.generator),
-      throws: s.throws || [],
-      env_keys: s.env_keys || [],
-      branches: s.branches || 0,
-    };
-    if (s.stale) {
-      symEntry.existing_summary = s.summary ?? null;
-      symEntry.existing_details = s.details ?? null;
-      symEntry.existing_tags = s.tags || [];
-    }
-    symbolsByFileId.get(s.file).push(symEntry);
+  let scopedFiles = allDirFiles;
+  let activeShardLabel = null;
+  if (shard) {
+    const parsedShard = parseShardSpec(shard);
+    activeShardLabel = parsedShard.label;
+    const assignments = computeShardAssignments(
+      allDirFiles,
+      symbolsByFileId,
+      fileMetaById,
+      parsedShard.total
+    );
+    scopedFiles = assignments[parsedShard.index - 1]?.files || [];
   }
 
-  const uncoveredSchemaFileSet = new Set(gaps.uncoveredSchemaFiles.map((f) => f.id));
-
-  const fileMetaById = new Map();
-  // Include a file in the queue if:
-  // 1) file is stale, 2) file needs summary/details/tags, 3) file has symbols needing work, OR 4) file is an uncovered schema file
-  const filesNeedingAttention = (index.files || []).filter((f) => {
-    if (!matchesDir(f.path)) return false;
-    const needsFileSummary = fileRequiresSummary(f) && (!f.summary || !f.summary.trim());
-    const fileDetailErrors =
-      f.details !== null && f.details !== undefined ? validateFileDetails(f, f.details) : [];
-    const needsFileDetails = fileRequiresSummary(f) && (!f.details || fileDetailErrors.length > 0);
-    const fileTagsRequired =
-      fileRequiresSummary(f) && Boolean(taxonomy.entity_tags?.required_on_files);
-    const fileTagErrors = validateEntityTags(f.id, f.tags || [], taxonomy, {
-      required: fileTagsRequired,
-    });
-    const needsFileTags = fileTagsRequired && fileTagErrors.length > 0;
-    const needsAttention =
-      f.stale ||
-      needsFileSummary ||
-      needsFileDetails ||
-      needsFileTags ||
-      symbolsByFileId.has(f.id) ||
-      uncoveredSchemaFileSet.has(f.id);
-    if (needsAttention) {
-      fileMetaById.set(f.id, {
-        needsFileSummary,
-        needsFileDetails,
-        fileDetailErrors,
-        needsFileTags,
-        fileTagErrors,
-      });
-    }
-    return needsAttention;
-  });
+  const safeOffset = Number.isInteger(offset) && offset > 0 ? offset : 0;
+  const slicedFiles = safeOffset > 0 ? scopedFiles.slice(safeOffset) : scopedFiles;
 
   const batchFiles = [];
   let cumLines = 0;
-  for (const f of filesNeedingAttention) {
+  for (const f of slicedFiles) {
     const fileLines = f.lines || 0;
     if (
+      !all &&
       batchFiles.length > 0 &&
       (batchFiles.length >= limit || maxLines <= 0 || cumLines + fileLines > maxLines)
     ) {
@@ -519,31 +772,30 @@ export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {
   }
 
   const groupedByDir = {};
-  const batchSymbolsFlat = [];
-
   for (const f of batchFiles) {
     const fDir = path.posix.dirname(f.path);
     if (!groupedByDir[fDir]) groupedByDir[fDir] = [];
     const fileSyms = symbolsByFileId.get(f.id) || [];
-    for (const s of fileSyms) {
-      batchSymbolsFlat.push({ ...s, file: f.id });
-    }
     const meta = fileMetaById.get(f.id);
+
+    const needs = [];
+    if (meta.needsFileSummary) needs.push('summary');
+    if (meta.needsFileDetails) needs.push('details');
+    if (meta.needsFileTags) needs.push('tags');
+    if (uncoveredSchemaFileSet.has(f.id)) needs.push('schema_fact');
+
     const fileEntry = {
       id: f.id,
       language: f.language,
       lines: f.lines,
-      stale: f.stale,
-      needs_file_summary: meta.needsFileSummary,
-      needs_file_details: meta.needsFileDetails,
-      detail_errors: meta.fileDetailErrors,
-      needs_file_tags: meta.needsFileTags,
-      tag_errors: meta.fileTagErrors,
-      needs_schema_fact: uncoveredSchemaFileSet.has(f.id),
-      exports: f.exports,
-      env_keys: f.env_keys,
+      needs,
       symbols_needing_summary: fileSyms,
     };
+    if (f.stale) fileEntry.stale = true;
+    if (meta.fileDetailErrors.length > 0) fileEntry.detail_errors = meta.fileDetailErrors;
+    if (meta.fileTagErrors.length > 0) fileEntry.tag_errors = meta.fileTagErrors;
+    if ((f.exports || []).length > 0) fileEntry.exports = f.exports;
+    if ((f.env_keys || []).length > 0) fileEntry.env_keys = f.env_keys;
     if (f.stale) {
       fileEntry.existing_summary = f.summary ?? null;
       fileEntry.existing_details = f.details ?? null;
@@ -569,35 +821,41 @@ export function buildTodo(index, { limit = 15, maxLines = 1500, dir = null } = {
     gaps.uncoveredSchemaFiles.length === 0 &&
     ((index.files || []).length === 0 || (index.facts || []).length > 0);
 
-  return {
-    taxonomy: {
+  const progress = {
+    complete: isComplete,
+    stale_facts_remaining: staleFacts.length,
+    unsummarized_files_remaining: gaps.unsummarizedFiles.length,
+    undocumented_symbols_remaining: gaps.undocumentedSymbols.length,
+    undetailed_files_remaining: gaps.undetailedFiles.length,
+    undetailed_symbols_remaining: gaps.undetailedSymbols.length,
+    untagged_files_remaining: gaps.untaggedFiles.length,
+    untagged_symbols_remaining: gaps.untaggedSymbols.length,
+    uncovered_env_keys_remaining: gaps.uncoveredEnvKeys,
+    uncovered_scripts_remaining: gaps.uncoveredScripts,
+    uncovered_schema_files_remaining: gaps.uncoveredSchemaFiles,
+    files_in_current_batch: batchFiles.length,
+    lines_in_current_batch: cumLines,
+    total_files_in_queue: scopedFiles.length,
+    remaining_after_batch: Math.max(0, slicedFiles.length - batchFiles.length),
+  };
+  if (activeShardLabel) progress.shard = activeShardLabel;
+  if (safeOffset > 0) progress.offset = safeOffset;
+
+  const result = {};
+  if (includeTaxonomy) {
+    result.taxonomy = {
       source: taxonomy.source,
       hash: taxonomy.hash,
       fact_categories: taxonomy.fact_categories,
       entity_tags: taxonomy.entity_tags,
-    },
-    progress: {
-      complete: isComplete,
-      stale_facts_remaining: staleFacts.length,
-      unsummarized_files_remaining: gaps.unsummarizedFiles.length,
-      undocumented_symbols_remaining: gaps.undocumentedSymbols.length,
-      undetailed_files_remaining: gaps.undetailedFiles.length,
-      undetailed_symbols_remaining: gaps.undetailedSymbols.length,
-      untagged_files_remaining: gaps.untaggedFiles.length,
-      untagged_symbols_remaining: gaps.untaggedSymbols.length,
-      uncovered_env_keys_remaining: gaps.uncoveredEnvKeys,
-      uncovered_scripts_remaining: gaps.uncoveredScripts,
-      uncovered_schema_files_remaining: gaps.uncoveredSchemaFiles,
-      files_in_current_batch: batchFiles.length,
-      lines_in_current_batch: cumLines,
-      total_files_in_queue: filesNeedingAttention.length,
-    },
-    stale_facts: staleFacts,
-    files_by_directory: groupedByDir,
-    symbols_to_summarize: batchSymbolsFlat,
-    categories_with_zero_facts: missingCategories,
-    existing_fact_ids: (index.facts || []).map((f) => f.id),
-  };
+    };
+  }
+  result.progress = progress;
+  result.stale_facts = staleFacts;
+  result.files_by_directory = groupedByDir;
+  result.categories_with_zero_facts = missingCategories;
+  result.existing_fact_ids = (index.facts || []).map((f) => f.id);
+  return result;
 }
 
 export function queryIndex(index, filters = {}) {

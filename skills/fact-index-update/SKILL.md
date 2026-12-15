@@ -30,31 +30,38 @@ node <skill_dir>/scripts/fact-cli.mjs link <repo_root>/fact_index.json <sibling_
 ```
 
 ### Step 3: Loop `todo` -> `patch` Until `todo.progress.complete === true`
-Fetch stale/added items, active `taxonomy`, and any completeness gaps:
+Fetch `plan` once for active `taxonomy` and shard count (if many files are stale/added, partition with `todo --shard <k>/<N> --all --no-taxonomy` across parallel subagents and merge via `patch --input-dir`), or loop `todo` -> `patch`:
 
 ```bash
-node <skill_dir>/scripts/fact-cli.mjs todo --index <repo_root>/fact_index.json --limit 15 --max-lines 1500
+node <skill_dir>/scripts/fact-cli.mjs plan --index <repo_root>/fact_index.json
+node <skill_dir>/scripts/fact-cli.mjs todo --index <repo_root>/fact_index.json --no-taxonomy --limit 25 --max-lines 3000
 ```
 
-For each batch, read the modified/added files cited in `todo`, resolve stale items in topological order (`dependency_depth: 0` upward), audit `existing_summary`/`existing_details`/`existing_tags`, and apply a targeted patch:
+For each batch, read the modified/added files cited in `todo`, resolve stale items in topological order (`dependency_depth: 0` upward), audit `existing_summary`/`existing_details`/`existing_tags`, and apply a targeted compact patch with `--partial`:
 
-* **`file_summaries` / `symbol_summaries`**: Update summaries for added or modified files and symbols.
-* **`file_details` / `symbol_details`**: Supply or audit structured `details` against AST metadata (`params`, `throws`, `branches`, `line_count`, `env_keys`).
-* **`file_tags` / `symbol_tags`**: Assign valid tags from `todo.taxonomy.entity_tags.values` (and replace any removed strict tags flagged by `tag_errors`).
+* **`files` / `symbols`**: Map IDs to `{ summary?, details?, tags?, mark_fresh? }`. Supply `details` only when `"details"` is in `needs` (`detail_tier: "full"`) or when auditing/fixing `existing_details` (`detail_errors`); omit `details` for `"summary"`-tier symbols unless updating existing details.
 * **`facts` (upsert)**: Rewrite `statement`, `tags`, `data`, and `sources` for stale facts, or migrate/replace facts flagged with `taxonomy_category_removed:<cat>` or `taxonomy_category_changed:<cat>`.
 * **`delete_facts`**: Pass `["fact:..."]` for obsolete or removed-category facts.
-* **`mark_fresh`**: Pass `["file:...", "sym:...", "fact:..."]` only when `existing_summary`, `existing_details`, `existing_tags`, and `detail_errors`/`tag_errors` are 100% accurate and valid.
+* **`mark_fresh`**: Pass `["file:...", "sym:...", "fact:..."]` (or `"mark_fresh": true` inside `files`/`symbols`) only when `existing_summary`, `existing_details`, `existing_tags`, and `detail_errors`/`tag_errors` are 100% accurate and valid.
 * **`add_links`**: Attach `"origin": "manual"` cross-repo links when needed.
 
 ```bash
-node <skill_dir>/scripts/fact-cli.mjs patch --index <repo_root>/fact_index.json --input - <<'EOF'
+node <skill_dir>/scripts/fact-cli.mjs patch --index <repo_root>/fact_index.json --partial --input - <<'EOF'
 {
-  "file_summaries": { "file:<path>": "..." },
-  "file_details": { "file:<path>": { "role": "...", "responsibilities": ["..."], "side_effects": ["..."], "internal_flow": "..." } },
-  "file_tags": { "file:<path>": ["..."] },
-  "symbol_summaries": { "sym:<path>#<name>:<kind>": "..." },
-  "symbol_details": { "sym:<path>#<name>:<kind>": { "purpose": "...", "behavior": ["..."], "inputs": {}, "outputs": "...", "side_effects": [], "errors": [] } },
-  "symbol_tags": { "sym:<path>#<name>:<kind>": ["..."] },
+  "files": {
+    "file:<path>": {
+      "summary": "...",
+      "tags": ["..."],
+      "details": { "role": "...", "responsibilities": ["..."], "side_effects": [], "internal_flow": "..." }
+    }
+  },
+  "symbols": {
+    "sym:<path>#<name>:<kind>": {
+      "summary": "...",
+      "tags": ["..."],
+      "details": { "purpose": "...", "behavior": ["..."], "inputs": {}, "outputs": "...", "side_effects": [], "errors": [] }
+    }
+  },
   "facts": [
     { "id": "fact:<category>:<slug>", "category": "...", "tags": ["..."], "statement": "...", "data": {}, "sources": [{ "file": "file:<path>", "symbol": "sym:...", "lines": [1, 10] }] }
   ],
@@ -74,8 +81,8 @@ node <skill_dir>/scripts/fact-cli.mjs validate --index <repo_root>/fact_index.js
 ## Rules
 
 * Mutate `fact_index.json` exclusively through [fact-cli.mjs](./scripts/fact-cli.mjs) (`sync`, `patch`, `link`).
-* Follow `todo.taxonomy` dynamically and keep `summary`, `details`, and `tags` complete for 100% of code/config files and 100% of symbols (all kinds, including primitive constants, variables, and properties).
-* Populate updated or newly added `facts[]` with verbatim values satisfying `todo.taxonomy.fact_categories[category].required_data` and valid `sources`.
+* Follow `plan.taxonomy` dynamically and fulfill `needs` for every file, symbol, and fact surfaced by `todo` (supply `symbol.details` when `"details"` is in `needs`; omit `details` for `"summary"`-tier symbols unless updating existing details).
+* Populate updated or newly added `facts[]` with verbatim values satisfying `plan.taxonomy.fact_categories[category].required_data` and valid `sources`.
 
 ## References
 

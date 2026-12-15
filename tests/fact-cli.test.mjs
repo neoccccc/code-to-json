@@ -6,8 +6,19 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { readJsonFile, writeCanonicalIndex } from '../skills/code-to-json/scripts/lib/canonical.mjs';
-import { buildStatus, buildTodo, linkLoadedIndexes, queryIndex } from '../skills/code-to-json/scripts/lib/link-query.mjs';
-import { applyPatch, validateIndex } from '../skills/code-to-json/scripts/lib/patch-validate.mjs';
+import {
+  buildPlan,
+  buildStatus,
+  buildTodo,
+  linkLoadedIndexes,
+  queryIndex,
+} from '../skills/code-to-json/scripts/lib/link-query.mjs';
+import {
+  applyPatch,
+  buildNestedClosureSet,
+  getSymbolEnrichmentTier,
+  validateIndex,
+} from '../skills/code-to-json/scripts/lib/patch-validate.mjs';
 import { scanRepository, syncRepository } from '../skills/code-to-json/scripts/lib/repo-scan.mjs';
 
 const BOOTSTRAP_CLI_PATH = path.resolve('skills/code-to-json/scripts/fact-cli.mjs');
@@ -1153,7 +1164,7 @@ export function compute(a, b) {
   assert.equal(todoBefore.progress.undocumented_symbols_remaining, 1);
   assert.equal(todoBefore.progress.undetailed_symbols_remaining, 1);
   assert.deepEqual(
-    todoBefore.symbols_to_summarize.map((s) => s.id),
+    todoBefore.files_by_directory.src[0].symbols_needing_summary.map((s) => s.id),
     ['sym:src/calc.js#compute:function']
   );
 
@@ -1468,7 +1479,7 @@ export function executeTask(taskId, attempt = 0) {
     },
   };
 
-  // 8. Summaries without details fails strict validation (including on MAX_RETRIES)
+  // 8. Summaries without details fails strict validation on full-tier executeTask (while MAX_RETRIES is summary-tier and still requires summary+tags)
   const summariesOnly = applyPatch(scanned, {
     file_summaries: validFileSummaries,
     symbol_summaries: validSymbolSummaries,
@@ -1477,9 +1488,15 @@ export function executeTask(taskId, attempt = 0) {
   const strictSummariesOnly = validateIndex(summariesOnly, { strict: true });
   assert.equal(strictSummariesOnly.ok, false);
   assert.ok(
-    strictSummariesOnly.errors.some((e) => e.includes('sym:src/worker.js#MAX_RETRIES:constant'))
+    strictSummariesOnly.errors.some(
+      (e) => e.includes('missing or have invalid details') && e.includes('sym:src/worker.js#executeTask:function')
+    )
   );
-  assert.ok(strictSummariesOnly.errors.some((e) => e.includes('missing or have invalid details')));
+  assert.ok(
+    strictSummariesOnly.errors.some(
+      (e) => e.includes('missing valid tags') && e.includes('sym:src/worker.js#MAX_RETRIES:constant')
+    )
+  );
 
   // 9. Details without summaries fails strict validation (including on MAX_RETRIES)
   const detailsOnly = applyPatch(scanned, {
@@ -1694,10 +1711,7 @@ export function shiftedFn(y) {
   assert.deepEqual(modTodoSym.existing_details.errors, [
     "Throws Error('BadFlag') when flag is truthy.",
   ]);
-  assert.deepEqual(
-    modTodoSym.params.map((p) => p.name),
-    ['flag', 'code']
-  );
+  assert.deepEqual(modTodoSym.params, ['flag', 'code']);
   assert.deepEqual(modTodoSym.throws, ["new Error('BadFlagV2')"]);
   assert.deepEqual(modTodoSym.env_keys, ['BETA_KEY']);
   assert.equal(modTodoSym.branches, 1);
@@ -2338,4 +2352,443 @@ test('sync handles taxonomy config evolution and validate --config detects taxon
 
   const todoAfter = buildTodo(synced);
   assert.ok(todoAfter.files_by_directory.src[0].tag_errors.some((e) => e.includes("unknown tag 'auth'")));
+});
+
+test('scan excludes test, fixture, story, and minified files by default, supports --include-tests, and sync preserves test inclusion', async (t) => {
+  const tmp = makeTempDir('test-exclusion');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/app.js': 'export function runApp() { return 1; }\n',
+    'src/app.test.js': 'import { runApp } from "./app.js"; export const t = runApp();\n',
+    'src/Button.stories.tsx': 'export const Primary = () => null;\n',
+    '__tests__/integration.spec.js': 'export const spec = true;\n',
+    'fixtures/sample.json': '{"ok":true}\n',
+    'dist-assets/vendor.min.js': 'function minified(){}\n',
+  });
+
+  const idxPath = path.join(tmp, 'fact_index.json');
+  execFileSync('node', [BOOTSTRAP_CLI_PATH, 'scan', '--repo', tmp, '--out', idxPath], {
+    encoding: 'utf8',
+  });
+  const defaultIdx = readJsonFile(idxPath);
+  assert.deepEqual(
+    defaultIdx.files.map((f) => f.path),
+    ['src/app.js']
+  );
+
+  // `--include-tests` includes tests/stories/fixtures, while still skipping minified/generated assets
+  execFileSync(
+    'node',
+    [BOOTSTRAP_CLI_PATH, 'scan', '--repo', tmp, '--out', idxPath, '--include-tests'],
+    { encoding: 'utf8' }
+  );
+  const withTestsIdx = readJsonFile(idxPath);
+  assert.deepEqual(
+    withTestsIdx.files.map((f) => f.path),
+    [
+      '__tests__/integration.spec.js',
+      'fixtures/sample.json',
+      'src/Button.stories.tsx',
+      'src/app.js',
+      'src/app.test.js',
+    ]
+  );
+
+  // Running `sync` without `--include-tests` preserves test inclusion when existing index tracked tests
+  execFileSync('node', [UPDATE_CLI_PATH, 'sync', '--repo', tmp, '--index', idxPath], {
+    encoding: 'utf8',
+  });
+  const syncedIdx = readJsonFile(idxPath);
+  assert.ok(syncedIdx.files.some((f) => f.path === 'src/app.test.js'));
+  assert.ok(syncedIdx.files.some((f) => f.path === '__tests__/integration.spec.js'));
+});
+
+test('pure barrel re-export modules are deterministically enriched during scan and omitted from todo', async (t) => {
+  const tmp = makeTempDir('barrel-auto');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/a.ts': 'export function alpha() { return 1; }\n',
+    'src/b.ts': 'export function beta() { return 2; }\n',
+    'src/index.ts': "export { alpha } from './a.js';\nexport { beta } from './b.js';\n",
+  });
+
+  const scanned = await scanRepository(tmp, { repoId: 'acme/barrel-demo' });
+  const barrel = scanned.files.find((f) => f.path === 'src/index.ts');
+  assert.ok(barrel);
+  assert.match(barrel.summary, /Barrel module re-exporting symbols from src\/a\.ts, src\/b\.ts/);
+  assert.equal(barrel.details.role, 'Module barrel re-export entrypoint.');
+  assert.deepEqual(barrel.tags, ['interface']);
+
+  const todo = buildTodo(scanned);
+  const queuedIds = Object.values(todo.files_by_directory)
+    .flat()
+    .map((f) => f.id);
+  assert.equal(queuedIds.includes('file:src/index.ts'), false);
+  assert.deepEqual(queuedIds, ['file:src/a.ts', 'file:src/b.ts']);
+});
+
+test('3-tier symbol completeness enforces full details for exported/throwing/env symbols, summary+tags for unexported helpers & exported primitives, and ast_only for nested closures & private constants', async (t) => {
+  const tmp = makeTempDir('three-tiers');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/service.ts': `const PRIVATE_LIMIT = 10;
+const PRIVATE_ENV_DEFAULT = process.env.SERVICE_MODE || 'prod';
+export const PUBLIC_VERSION = '1.0.0';
+
+function internalHelper(x: number) {
+  function nestedClosure(y: number) {
+    return y + 1;
+  }
+  return nestedClosure(x) + PRIVATE_LIMIT;
+}
+
+export function runService(input: string): string {
+  if (!input) {
+    throw new Error('Empty input');
+  }
+  return \`\${PRIVATE_ENV_DEFAULT}:\${internalHelper(1)}:\${PUBLIC_VERSION}:\${input}\`;
+}
+`,
+  });
+
+  const scanned = await scanRepository(tmp, { repoId: 'acme/tiers' });
+  const nestedSet = buildNestedClosureSet(scanned.symbols);
+  const byId = new Map(scanned.symbols.map((s) => [s.id, s]));
+
+  assert.equal(getSymbolEnrichmentTier(byId.get('sym:src/service.ts#PRIVATE_LIMIT:constant'), nestedSet), 'ast_only');
+  assert.equal(getSymbolEnrichmentTier(byId.get('sym:src/service.ts#PRIVATE_ENV_DEFAULT:constant'), nestedSet), 'full');
+  assert.equal(getSymbolEnrichmentTier(byId.get('sym:src/service.ts#PUBLIC_VERSION:constant'), nestedSet), 'summary');
+  assert.equal(getSymbolEnrichmentTier(byId.get('sym:src/service.ts#internalHelper:function'), nestedSet), 'summary');
+  assert.equal(getSymbolEnrichmentTier(byId.get('sym:src/service.ts#internalHelper.nestedClosure:function'), nestedSet), 'ast_only');
+  assert.equal(getSymbolEnrichmentTier(byId.get('sym:src/service.ts#runService:function'), nestedSet), 'full');
+
+  const statusBefore = buildStatus(scanned);
+  assert.deepEqual(statusBefore.symbols.tiers, { full: 2, summary: 2, ast_only: 2 });
+
+  const todo = buildTodo(scanned, { includeTaxonomy: false });
+  assert.equal(todo.taxonomy, undefined);
+  assert.equal(todo.symbols_to_summarize, undefined);
+  const symEntries = todo.files_by_directory.src[0].symbols_needing_summary;
+  assert.deepEqual(
+    symEntries.map((s) => s.id),
+    [
+      'sym:src/service.ts#PRIVATE_ENV_DEFAULT:constant',
+      'sym:src/service.ts#PUBLIC_VERSION:constant',
+      'sym:src/service.ts#internalHelper:function',
+      'sym:src/service.ts#runService:function',
+    ]
+  );
+
+  // Patch only required tiers using compact `files`/`symbols` shape; leave ast_only untouched
+  const patched = applyPatch(scanned, {
+    files: {
+      'file:src/service.ts': {
+        summary: 'Service execution module.',
+        tags: ['domain'],
+        details: {
+          role: 'Service module',
+          responsibilities: ['Runs runService with SERVICE_MODE configuration.'],
+          side_effects: ['Reads process.env.SERVICE_MODE'],
+        },
+      },
+    },
+    symbols: {
+      'sym:src/service.ts#PRIVATE_ENV_DEFAULT:constant': {
+        summary: 'Default service mode read from SERVICE_MODE.',
+        tags: ['config'],
+        details: { purpose: 'Reads process.env.SERVICE_MODE with prod fallback.' },
+      },
+      'sym:src/service.ts#PUBLIC_VERSION:constant': {
+        summary: 'Public API version string 1.0.0.',
+        tags: ['config'],
+      },
+      'sym:src/service.ts#internalHelper:function': {
+        summary: 'Applies nestedClosure and PRIVATE_LIMIT offset.',
+        tags: ['utility'],
+      },
+      'sym:src/service.ts#runService:function': {
+        summary: 'Validates input and formats service response.',
+        tags: ['domain', 'interface'],
+        details: {
+          behavior: ['Throws on empty input.', 'Combines mode, helper output, and version.'],
+          inputs: { input: 'Non-empty request string.' },
+          outputs: 'Formatted response string.',
+          side_effects: [],
+          errors: ["Throws Error('Empty input') when input is falsy."],
+        },
+      },
+    },
+    facts: [
+      {
+        id: 'fact:config:service-mode',
+        category: 'config',
+        tags: ['config'],
+        statement: 'SERVICE_MODE sets service mode (default prod).',
+        data: { keys: ['SERVICE_MODE'], defaults: { SERVICE_MODE: 'prod' } },
+        sources: [{ file: 'file:src/service.ts', symbol: 'sym:src/service.ts#PRIVATE_ENV_DEFAULT:constant', lines: [2, 2] }],
+      },
+      {
+        id: 'fact:interface:run-service',
+        category: 'interface',
+        tags: ['interface'],
+        statement: 'Exposes runService.',
+        data: { role: 'provider', channel: 'ModuleExport', identifiers: ['runService'] },
+        sources: [{ file: 'file:src/service.ts', symbol: 'sym:src/service.ts#runService:function', lines: [12, 17] }],
+      },
+    ],
+  });
+  assert.equal(patched.ok, true, JSON.stringify(patched.errors));
+
+  const strictRes = validateIndex(patched.index, { strict: true });
+  assert.equal(strictRes.ok, true, JSON.stringify(strictRes.errors));
+  assert.equal(buildTodo(patched.index).progress.complete, true);
+
+  // ast_only symbols stay in AST with summary: null, details: null, tags: []
+  const nestedAst = patched.index.symbols.find((s) => s.id === 'sym:src/service.ts#internalHelper.nestedClosure:function');
+  assert.ok(nestedAst);
+  assert.equal(nestedAst.summary, null);
+  assert.equal(nestedAst.details, null);
+  assert.deepEqual(nestedAst.tags, []);
+});
+
+test('compact patch supports --partial error recovery, --dry-run, and --input-dir shard merging', async (t) => {
+  const tmp = makeTempDir('partial-merge');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/a.js': 'export function fnA(x) { return x; }\n',
+    'src/b.js': 'export function fnB(y) { return y; }\n',
+  });
+
+  const idxPath = path.join(tmp, 'fact_index.json');
+  const scanned = await scanRepository(tmp, { repoId: 'acme/partial' });
+  writeCanonicalIndex(idxPath, scanned);
+
+  // 1. Unit test partial apply: valid entities commit, errored symbol stays stale, bad embedded fact is rolled back
+  const partialRes = applyPatch(
+    scanned,
+    {
+      files: {
+        'file:src/a.js': {
+          summary: 'Module A.',
+          tags: ['domain'],
+          details: { role: 'Module A', responsibilities: ['Exports fnA.'] },
+        },
+      },
+      symbols: {
+        'sym:src/a.js#fnA:function': {
+          summary: 'Returns x.',
+          tags: ['domain'],
+          details: {
+            behavior: ['Returns x.'],
+            inputs: { x: 'Input x.' },
+            outputs: 'x',
+            side_effects: [],
+            errors: [],
+          },
+        },
+        'sym:src/b.js#fnB:function': {
+          summary: 'Returns y.',
+          tags: ['invalid-tag'],
+          details: {
+            behavior: ['Returns y.'],
+            inputs: { y: 'Input y.' },
+            outputs: 'y',
+            side_effects: [],
+            errors: [],
+          },
+        },
+      },
+      facts: [
+        {
+          id: 'fact:interface:good-a',
+          category: 'interface',
+          tags: ['interface'],
+          statement: 'Exposes fnA.',
+          data: { role: 'provider', channel: 'Export', identifiers: ['fnA'] },
+          sources: [{ file: 'file:src/a.js', symbol: 'sym:src/a.js#fnA:function', lines: [1, 1] }],
+        },
+        {
+          id: 'fact:flow:bad-ref',
+          category: 'flow',
+          tags: ['domain'],
+          statement: 'Broken ref.',
+          data: { trigger: 'fnA', steps: ['sym:src/missing.js#nope:function'] },
+          sources: [{ file: 'file:src/a.js', symbol: 'sym:src/a.js#fnA:function', lines: [1, 1] }],
+        },
+      ],
+    },
+    { partial: true }
+  );
+
+  assert.equal(partialRes.ok, false);
+  assert.equal(partialRes.partial_applied, true);
+  assert.equal(partialRes.applied.files, 1);
+  assert.equal(partialRes.applied.symbols, 1); // fnA applied cleanly; fnB errored on tag
+  assert.equal(partialRes.applied.facts, 1); // good-a kept; bad-ref rolled back
+  assert.ok(partialRes.index.facts.some((f) => f.id === 'fact:interface:good-a'));
+  assert.equal(partialRes.index.facts.some((f) => f.id === 'fact:flow:bad-ref'), false);
+  const fnBAfter = partialRes.index.symbols.find((s) => s.id === 'sym:src/b.js#fnB:function');
+  assert.equal(fnBAfter.summary, 'Returns y.');
+  assert.deepEqual(fnBAfter.tags, []);
+
+  // 2. CLI `--dry-run` does not mutate fact_index.json on disk
+  const workDir = path.join(tmp, '.fact_work');
+  fs.mkdirSync(workDir, { recursive: true });
+  const shard1Path = path.join(workDir, 'patch-shard-1.json');
+  const shard2Path = path.join(workDir, 'patch-shard-2.json');
+
+  fs.writeFileSync(
+    shard1Path,
+    JSON.stringify({
+      files: {
+        'file:src/a.js': {
+          summary: 'Module A.',
+          tags: ['domain'],
+          details: { role: 'Module A', responsibilities: ['Exports fnA.'] },
+        },
+      },
+      symbols: {
+        'sym:src/a.js#fnA:function': {
+          summary: 'Returns x.',
+          tags: ['domain'],
+          details: {
+            behavior: ['Returns x.'],
+            inputs: { x: 'Input x.' },
+            outputs: 'x',
+            side_effects: [],
+            errors: [],
+          },
+        },
+      },
+    })
+  );
+
+  fs.writeFileSync(
+    shard2Path,
+    JSON.stringify({
+      files: {
+        'file:src/b.js': {
+          summary: 'Module B.',
+          tags: ['domain'],
+          details: { role: 'Module B', responsibilities: ['Exports fnB.'] },
+        },
+      },
+      symbols: {
+        'sym:src/b.js#fnB:function': {
+          summary: 'Returns y.',
+          tags: ['domain'],
+          details: {
+            behavior: ['Returns y.'],
+            inputs: { y: 'Input y.' },
+            outputs: 'y',
+            side_effects: [],
+            errors: [],
+          },
+        },
+      },
+      facts: [
+        {
+          id: 'fact:interface:exports',
+          category: 'interface',
+          tags: ['interface'],
+          statement: 'Exposes fnA and fnB.',
+          data: { role: 'provider', channel: 'Export', identifiers: ['fnA', 'fnB'] },
+          sources: [{ file: 'file:src/a.js', symbol: 'sym:src/a.js#fnA:function', lines: [1, 1] }],
+        },
+      ],
+    })
+  );
+
+  const beforeDryRun = fs.readFileSync(idxPath, 'utf8');
+  const dryOut = JSON.parse(
+    execFileSync('node', [BOOTSTRAP_CLI_PATH, 'patch', '--index', idxPath, '--input', shard1Path, '--dry-run'], {
+      encoding: 'utf8',
+    })
+  );
+  assert.equal(dryOut.ok, true);
+  assert.equal(dryOut.dry_run, true);
+  assert.equal(dryOut.applied.files, 1);
+  assert.equal(fs.readFileSync(idxPath, 'utf8'), beforeDryRun);
+
+  // 3. CLI `--input-dir` merges both shard patch files in one write and passes strict validation
+  const mergeOut = JSON.parse(
+    execFileSync('node', [BOOTSTRAP_CLI_PATH, 'patch', '--index', idxPath, '--input-dir', workDir, '--partial'], {
+      encoding: 'utf8',
+    })
+  );
+  assert.equal(mergeOut.ok, true);
+  assert.equal(mergeOut.files_processed, 2);
+  assert.equal(mergeOut.applied.files, 2);
+  assert.equal(mergeOut.applied.symbols, 2);
+  assert.equal(mergeOut.applied.facts, 1);
+
+  const validateOut = JSON.parse(
+    execFileSync('node', [BOOTSTRAP_CLI_PATH, 'validate', '--index', idxPath, '--strict'], {
+      encoding: 'utf8',
+    })
+  );
+  assert.equal(validateOut.ok, true);
+});
+
+test('plan and todo --shard split monolithic directories evenly with zero overlap, full coverage, and offset pagination', async (t) => {
+  const tmp = makeTempDir('balanced-shards');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const files = {
+    'config/env.js': 'export function getPort() { return process.env.PORT || "3000"; }\n',
+    'config/flags.js': 'export function isEnabled() { return true; }\n',
+  };
+  for (let i = 1; i <= 12; i += 1) {
+    files[`src/mod${String(i).padStart(2, '0')}.js`] =
+      `export function fn${i}(arg) {\n  if (!arg) throw new Error('bad');\n  return arg + ${i};\n}\n`;
+  }
+  writeFiles(tmp, files);
+
+  const idxPath = path.join(tmp, 'fact_index.json');
+  const scanned = await scanRepository(tmp, { repoId: 'acme/sharded' });
+  writeCanonicalIndex(idxPath, scanned);
+
+  const plan = buildPlan(scanned, { shards: 3 });
+  assert.equal(plan.recommended_shards, 3);
+  assert.equal(plan.total_files, 14);
+  assert.equal(plan.shards.length, 3);
+  for (const s of plan.shards) {
+    assert.ok(s.files_count >= 4 && s.files_count <= 6, `Unexpected shard file count: ${JSON.stringify(s)}`);
+  }
+
+  // Gather files from each shard via CLI `todo --shard k/3 --all --no-taxonomy`
+  const seenFiles = new Set();
+  for (let k = 1; k <= 3; k += 1) {
+    const todoOut = JSON.parse(
+      execFileSync(
+        'node',
+        [BOOTSTRAP_CLI_PATH, 'todo', '--index', idxPath, '--shard', `${k}/3`, '--all', '--no-taxonomy'],
+        { encoding: 'utf8' }
+      )
+    );
+    assert.equal(todoOut.taxonomy, undefined);
+    assert.equal(todoOut.progress.shard, `${k}/3`);
+    assert.equal(todoOut.progress.remaining_after_batch, 0);
+    const shardFiles = Object.values(todoOut.files_by_directory).flat();
+    for (const f of shardFiles) {
+      assert.equal(seenFiles.has(f.id), false, `Duplicate file ${f.id} across shards`);
+      seenFiles.add(f.id);
+    }
+  }
+  assert.equal(seenFiles.size, 14);
+
+  // Verify `--offset` pagination on shard 1/3
+  const page1 = buildTodo(scanned, { shard: '1/3', limit: 2, maxLines: 5000, includeTaxonomy: false });
+  const page2 = buildTodo(scanned, { shard: '1/3', offset: 2, limit: 10, maxLines: 5000, includeTaxonomy: false });
+  const page1Ids = Object.values(page1.files_by_directory).flat().map((f) => f.id);
+  const page2Ids = Object.values(page2.files_by_directory).flat().map((f) => f.id);
+  assert.equal(page1Ids.length, 2);
+  assert.equal(page1Ids.length + page2Ids.length, page1.progress.total_files_in_queue);
+  for (const id of page1Ids) {
+    assert.equal(page2Ids.includes(id), false);
+  }
 });

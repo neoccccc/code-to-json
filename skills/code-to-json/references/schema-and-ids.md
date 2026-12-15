@@ -40,25 +40,40 @@ Inside a single repository's `fact_index.json`, IDs stay local (`sym:src/a.js#ru
 
 ---
 
-## 3. Structured `file.details` & `symbol.details` Schemas and Strict Validation
+## 3. Scope Filtering, Barrel Auto-Enrichment & 3-Tier Symbol Completeness
 
-Both `summary`, `details`, and `tags` (when `required_on_files` / `required_on_symbols` are enabled) are required for 100% of code/config files (all languages except `markdown` and `other`) and 100% of symbols across all kinds (no primitive-value exemption).
+### Scope Filtering (`--include-tests`) & Pure Barrel Auto-Enrichment
+* `scan` excludes test, spec, mock, fixture, snapshot, story, and minified/generated files (`*.test.*`, `*.spec.*`, `__tests__/`, `fixtures/`, `*.min.js`, `*.map`) by default; pass `--include-tests` to include tests/fixtures. `sync` automatically preserves test-inclusion behavior from the existing index unless `--include-tests` is passed.
+* Pure barrel re-export files (`rawSymbols.length === 0`, `exports.length > 0`, `env_keys.length === 0`, `resolvedImports.length > 0`) are deterministically populated with `summary`, `details`, and valid `tags` during `scan`, keeping them out of `todo`.
 
 ### `files[].details`
-* **Required**: `role` (non-empty `string`), `responsibilities` (non-empty `string[]`).
+* Required for all code/config files (all languages except `markdown` and `other`): `role` (non-empty `string`), `responsibilities` (non-empty `string[]`).
 * **Optional**: `side_effects` (`string[]`), `internal_flow` (non-empty `string`), `notes` (`string[]`).
 
-### `symbols[].details`
-Allowed keys: `purpose`, `behavior`, `inputs`, `outputs`, `side_effects`, `errors`, `edge_cases`, `fields`, `state`, `invariants`.
+### 3-Tier `symbols[]` Completeness & `symbols[].details`
+Symbols stay 100% present in AST `symbols[]` (`calls`, `refs`, `hash`, `lines`, staleness cascade), while semantic enrichment follows 3 tiers surfaced as `detail_tier` and `needs` in `todo`:
 
-| Symbol `kind` | Required Keys | Optional Keys | AST-Backed Strict Validation Rules |
+1. **`full`** (requires `summary` + `tags` + validated `details`):
+   * Exported `function` / `method` / `constructor`, or any callable with `throws.length > 0` or `env_keys.length > 0`.
+   * All `class`, `interface`, `type`, `enum`.
+   * All `namespace` / `constant` / `variable` / `property` with `env_keys.length > 0`, plus exported non-primitive ones (`value === null`).
+2. **`summary`** (requires `summary` + `tags`; `details` optional, validated if supplied):
+   * Unexported top-level/class callables without `throws` or `env_keys`.
+   * Exported primitive constants/variables/properties (`value !== null`).
+3. **`ast_only`** (excluded from `todo` and passes `validate --strict` with `summary: null, details: null, tags: []`):
+   * Nested closures declared inside functions/methods.
+   * Unexported `constant` / `variable` / `property` / `namespace` without `env_keys`.
+
+Allowed keys in `symbols[].details`: `purpose`, `behavior`, `inputs`, `outputs`, `side_effects`, `errors`, `edge_cases`, `fields`, `state`, `invariants`.
+
+| Symbol `kind` | Required Keys (when `detail_tier === "full"` or `details` supplied) | Optional Keys | AST-Backed Strict Validation Rules |
 | :--- | :--- | :--- | :--- |
 | **`function`**, **`method`**, **`constructor`** | `behavior` (`string[]`), `side_effects` (`string[]`), `errors` (`string[]`); plus `outputs` (`string`, required for `function`/`method`) and `inputs` (`object`, required if `params.length > 0`) | `purpose`, `edge_cases`, `invariants` | `behavior.length >= 2` if `line_count >= 15` or AST `branches >= 2`; `inputs` must define a non-empty string for every AST `params[].name`; `errors` must be non-empty if AST `throws.length > 0` (use `[]` if none; `side_effects: []` if pure). |
 | **`interface`**, **`type`**, **`enum`** | `purpose` (`string`), plus non-empty `fields` (`object`) **or** non-empty `invariants` (`string[]`) | `edge_cases`, `fields`, `invariants` | `fields` maps member/field names to non-empty descriptions; at least one of `fields` or `invariants` must be non-empty. |
 | **`class`** | `purpose` (`string`), `state` (`string[]`) | `fields`, `invariants`, `side_effects`, `edge_cases` | `state` must be a `string[]` (use `[]` if stateless). |
-| **`constant`**, **`variable`**, **`property`**, **`namespace`** | `purpose` (`string`) | `fields`, `invariants`, `edge_cases`, `side_effects` | All symbols require `summary`, `details.purpose`, and `tags` (no exemption for primitive literals). |
+| **`constant`**, **`variable`**, **`property`**, **`namespace`** | `purpose` (`string`) | `fields`, `invariants`, `edge_cases`, `side_effects` | Required when `detail_tier === "full"`; optional (but validated if provided) when `summary` or `ast_only`. |
 
-* **Symbol `env_keys` coverage (all kinds):** Whenever AST `sym.env_keys` is non-empty, every key in `sym.env_keys` must be documented within `sym.details`.
+* **Symbol `env_keys` coverage (all kinds):** Whenever AST `sym.env_keys` is non-empty, the symbol is `full` tier and every key in `sym.env_keys` must be documented within `sym.details`.
 
 ---
 
@@ -89,74 +104,67 @@ Users can set `"extends_defaults": true` (default) to add custom categories (e.g
 
 ---
 
-## 5. Full `patch` Payload Example
+## 5. Compact `patch` Format, Partial Apply & Parallel Sharding
+
+`fact-cli.mjs patch` supports both the compact per-entity format (`files`, `symbols`) and legacy flat maps (`file_summaries`, `symbol_summaries`, etc.), plus:
+* `--partial`: commits all valid files/symbols/facts while leaving errored entities flagged for retry (exits `1` with `applied` counts and `errors`).
+* `--dry-run`: validates a patch without modifying `fact_index.json` (used by shard subagents before handing off).
+* `--input-dir <dir>` (or repeated `--input <file>`): merges all `*.json` shard patches in sorted order in a single CLI write.
+* `plan` + `todo --shard <k>/<N> --all --no-taxonomy`: partitions large repos by balanced line/symbol weight (splitting monolithic directories like `src/`) without repeating `taxonomy` or `symbols_to_summarize`.
 
 ```json
 {
-  "file_summaries": {
-    "file:src/orders/create.ts": "Validates incoming OrderInput payloads and persists orders."
-  },
-  "file_details": {
+  "files": {
     "file:src/orders/create.ts": {
-      "role": "Order creation service module",
-      "responsibilities": [
-        "Defines OrderInput payload contract",
-        "Normalizes line items and clamps item quantities",
-        "Persists validated orders via OrderStore"
-      ],
-      "side_effects": ["Writes order records to OrderStore"],
-      "internal_flow": "createOrder normalizes items with normalizeItems, validates customerId/stock, and inserts an order record."
+      "summary": "Validates incoming OrderInput payloads and persists orders.",
+      "tags": ["domain", "interface"],
+      "details": {
+        "role": "Order creation service module",
+        "responsibilities": [
+          "Defines OrderInput payload contract",
+          "Normalizes line items and clamps item quantities",
+          "Persists validated orders via OrderStore"
+        ],
+        "side_effects": ["Writes order records to OrderStore"],
+        "internal_flow": "createOrder normalizes items with normalizeItems, validates customerId/stock, and inserts an order record."
+      }
     }
   },
-  "file_tags": {
-    "file:src/orders/create.ts": ["domain", "interface"]
-  },
-  "symbol_summaries": {
-    "sym:src/orders/create.ts#OrderInput:interface": "Input payload contract for creating an order.",
-    "sym:src/orders/create.ts#normalizeItems:function": "Internal helper that deduplicates line items and clamps quantities.",
-    "sym:src/orders/create.ts#createOrder:function": "Validates stock and inserts a normalized order record."
-  },
-  "symbol_details": {
+  "symbols": {
     "sym:src/orders/create.ts#OrderInput:interface": {
-      "purpose": "Defines the required fields for createOrder payloads.",
-      "fields": {
-        "customerId": "Non-empty customer identifier string",
-        "items": "Non-empty array of line items with sku and qty",
-        "currency": "ISO currency code defaulting to 'USD' when omitted"
-      },
-      "invariants": ["items.length >= 1"]
+      "summary": "Input payload contract for creating an order.",
+      "tags": ["data", "domain"],
+      "details": {
+        "purpose": "Defines the required fields for createOrder payloads.",
+        "fields": {
+          "customerId": "Non-empty customer identifier string",
+          "items": "Non-empty array of line items with sku and qty",
+          "currency": "ISO currency code defaulting to 'USD' when omitted"
+        },
+        "invariants": ["items.length >= 1"]
+      }
     },
     "sym:src/orders/create.ts#normalizeItems:function": {
-      "purpose": "Canonicalizes order line items before persistence.",
-      "behavior": [
-        "Merges duplicate SKUs by summing quantities",
-        "Clamps each item qty to the range 1..99"
-      ],
-      "inputs": {
-        "items": "Raw OrderInput.items array"
-      },
-      "outputs": "Deduplicated OrderItem[] sorted by sku",
-      "side_effects": [],
-      "errors": []
+      "summary": "Internal helper that deduplicates line items and clamps quantities.",
+      "tags": ["domain", "utility"]
     },
     "sym:src/orders/create.ts#createOrder:function": {
-      "purpose": "Creates and persists a validated order.",
-      "behavior": [
-        "Rejects empty customerId or empty items array",
-        "Normalizes line items via normalizeItems and persists order via store.insert"
-      ],
-      "inputs": {
-        "input": "OrderInput payload"
-      },
-      "outputs": "Promise resolving to { orderId: string }",
-      "side_effects": ["Inserts order row into OrderStore"],
-      "errors": ["Throws ValidationError when customerId or items are invalid"]
+      "summary": "Validates stock and inserts a normalized order record.",
+      "tags": ["domain", "interface"],
+      "details": {
+        "purpose": "Creates and persists a validated order.",
+        "behavior": [
+          "Rejects empty customerId or empty items array",
+          "Normalizes line items via normalizeItems and persists order via store.insert"
+        ],
+        "inputs": {
+          "input": "OrderInput payload"
+        },
+        "outputs": "Promise resolving to { orderId: string }",
+        "side_effects": ["Inserts order row into OrderStore"],
+        "errors": ["Throws ValidationError when customerId or items are invalid"]
+      }
     }
-  },
-  "symbol_tags": {
-    "sym:src/orders/create.ts#OrderInput:interface": ["data", "domain"],
-    "sym:src/orders/create.ts#normalizeItems:function": ["domain", "utility"],
-    "sym:src/orders/create.ts#createOrder:function": ["domain", "interface"]
   },
   "facts": [
     {
