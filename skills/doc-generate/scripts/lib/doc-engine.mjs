@@ -1,14 +1,17 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   DOC_LOCK_SCHEMA_VERSION,
   compareStrings,
   hashCanonical,
+  readJsonFile,
   sha256Text,
   uniqueSorted,
 } from './canonical.mjs';
 import { extractManualBlocksForInstances, mergeManualBlocks } from './manual-blocks.mjs';
 import { renderDeterministicSection } from './render-deterministic.mjs';
 import { interpolateRepoName, selectContractInstances } from './selector.mjs';
+import { lintContract } from './validate-lint.mjs';
 
 const FENCE_RE = /^(\s*)(`{3,}|~{3,})(.*)$/;
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
@@ -1347,5 +1350,230 @@ export function getDocumentStatus({
     },
     instances,
     warnings: sel.warnings,
+  };
+}
+
+const DISCOVER_DEFAULT_SKIP_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.github',
+  '.agents',
+  'skills',
+  'dist',
+  'build',
+  'coverage',
+  '.fact_work',
+  '.doc_work',
+  '.doc-contracts',
+]);
+
+const DISCOVER_CUSTOM_DIR_SKIP = new Set(['.git', 'node_modules']);
+
+function collectContractFiles(scanRoot, skipDirs, repoRoot) {
+  const found = [];
+  if (!fs.existsSync(scanRoot) || !fs.statSync(scanRoot).isDirectory()) {
+    return found;
+  }
+
+  function walk(dir) {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (skipDirs.has(entry.name)) continue;
+        walk(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith('.contract.json')) {
+        found.push({
+          absPath: fullPath,
+          relPath: toPosixRelative(repoRoot, fullPath),
+        });
+      }
+    }
+  }
+
+  walk(scanRoot);
+  found.sort((a, b) => compareStrings(a.relPath, b.relPath));
+  return found;
+}
+
+/**
+ * Discovers `*.contract.json` files in a repository (or explicit contractsDir),
+ * lints each contract, and checks its generation/staleness status against `fact_index.json`
+ * and any existing lockfile/Markdown output.
+ */
+export function discoverContracts({
+  repoRoot = null,
+  indexPath = null,
+  index = null,
+  siblingIndexes = [],
+  contractsDir = null,
+} = {}) {
+  const resolvedRepoRoot = path.resolve(
+    repoRoot || (indexPath ? inferRepoRootFromIndex(indexPath) : process.cwd())
+  );
+  const resolvedIndexPath = path.resolve(
+    indexPath || path.join(resolvedRepoRoot, 'ai-docs', 'fact_index.json')
+  );
+  const scanRoot = contractsDir ? path.resolve(contractsDir) : resolvedRepoRoot;
+  const skipDirs = contractsDir ? DISCOVER_CUSTOM_DIR_SKIP : DISCOVER_DEFAULT_SKIP_DIRS;
+
+  const files = collectContractFiles(scanRoot, skipDirs, resolvedRepoRoot);
+
+  const indexStaleCount = index
+    ? (index.files || []).filter((f) => f.stale).length +
+      (index.symbols || []).filter((s) => s.stale).length +
+      (index.facts || []).filter((f) => f.stale).length
+    : 0;
+
+  const contracts = [];
+
+  for (const { absPath, relPath } of files) {
+    let contract;
+    try {
+      contract = readJsonFile(absPath);
+    } catch (err) {
+      contracts.push({
+        contract_path: relPath,
+        id: null,
+        title: null,
+        description: null,
+        audience: null,
+        output_path: null,
+        output_exists: false,
+        lock_exists: false,
+        action_hint: 'invalid',
+        counts: null,
+        errors: [`Failed to parse JSON: ${err?.message || String(err)}`],
+      });
+      continue;
+    }
+
+    const lint = lintContract(contract);
+    if (!lint.ok) {
+      let fallbackOut = null;
+      let fallbackOutExists = false;
+      let fallbackLockExists = false;
+      if (contract?.id && contract?.output?.default_path) {
+        const paths = resolveDocPaths({
+          contract,
+          indexPath: resolvedIndexPath,
+          repoRoot: resolvedRepoRoot,
+        });
+        fallbackOut = paths.relativeOutPath;
+        fallbackOutExists = fs.existsSync(paths.outPath);
+        fallbackLockExists = fs.existsSync(paths.lockPath);
+      }
+      contracts.push({
+        contract_path: relPath,
+        id: typeof contract?.id === 'string' ? contract.id : null,
+        title: typeof contract?.title === 'string' ? contract.title : null,
+        description: typeof contract?.description === 'string' ? contract.description : null,
+        audience: typeof contract?.audience === 'string' ? contract.audience : null,
+        output_path: fallbackOut,
+        output_exists: fallbackOutExists,
+        lock_exists: fallbackLockExists,
+        action_hint: 'invalid',
+        counts: null,
+        errors: lint.errors,
+      });
+      continue;
+    }
+
+    const paths = resolveDocPaths({
+      contract,
+      indexPath: resolvedIndexPath,
+      repoRoot: resolvedRepoRoot,
+    });
+    const outputExists = fs.existsSync(paths.outPath);
+    const lockExists = fs.existsSync(paths.lockPath);
+
+    if (!index) {
+      contracts.push({
+        contract_path: relPath,
+        id: contract.id,
+        title: contract.title,
+        description: contract.description,
+        audience: contract.audience,
+        output_path: paths.relativeOutPath,
+        output_exists: outputExists,
+        lock_exists: lockExists,
+        action_hint: outputExists ? 'update_stale' : 'generate_new',
+        counts: null,
+        errors: [],
+      });
+      continue;
+    }
+
+    let lock = null;
+    const entryErrors = [];
+    if (lockExists) {
+      try {
+        lock = readJsonFile(paths.lockPath);
+      } catch (err) {
+        entryErrors.push(`Invalid lockfile '${toPosixRelative(resolvedRepoRoot, paths.lockPath)}': ${err?.message || String(err)}`);
+      }
+    }
+    const existingMarkdown = outputExists ? fs.readFileSync(paths.outPath, 'utf8') : null;
+
+    if (entryErrors.length > 0) {
+      contracts.push({
+        contract_path: relPath,
+        id: contract.id,
+        title: interpolateRepoName(contract.title, index),
+        description: contract.description,
+        audience: contract.audience,
+        output_path: paths.relativeOutPath,
+        output_exists: outputExists,
+        lock_exists: lockExists,
+        action_hint: 'invalid',
+        counts: null,
+        errors: entryErrors,
+      });
+      continue;
+    }
+
+    const status = getDocumentStatus({
+      contract,
+      index,
+      siblingIndexes,
+      lock,
+      existingMarkdown,
+    });
+
+    let actionHint;
+    if (!status.ok) {
+      actionHint = 'invalid';
+    } else if (!outputExists && !lockExists) {
+      actionHint = 'generate_new';
+    } else if (status.up_to_date) {
+      actionHint = 'up_to_date';
+    } else {
+      actionHint = 'update_stale';
+    }
+
+    contracts.push({
+      contract_path: relPath,
+      id: contract.id,
+      title: interpolateRepoName(contract.title, index),
+      description: contract.description,
+      audience: contract.audience,
+      output_path: paths.relativeOutPath,
+      output_exists: outputExists,
+      lock_exists: lockExists,
+      action_hint: actionHint,
+      counts: status.ok ? status.counts : null,
+      errors: status.ok ? [] : status.errors,
+    });
+  }
+
+  return {
+    ok: true,
+    action: 'discover',
+    repo_root: resolvedRepoRoot,
+    index_path: resolvedIndexPath,
+    index_exists: Boolean(index),
+    index_stale_count: indexStaleCount,
+    count: contracts.length,
+    contracts,
   };
 }

@@ -1296,3 +1296,161 @@ test('8. parallel sharding (todo --shard <k>/<N> + patch --input-dir) and standa
   );
   assert.equal(val.ok, true);
 });
+
+test('9. discover lists repo contracts with action_hint (generate_new, up_to_date, update_stale), ignores skill presets, and supports --contracts-dir', async (t) => {
+  const tmp = makeTempDir('discover');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const { repoA, indexAPath, indexBPath } = await createSampleLinkedRepos(tmp);
+
+  // Decoy preset installed under .github/skills/ must be ignored by discover
+  writeFiles(repoA, {
+    '.github/skills/doc-contract/presets/api-reference.contract.json': fs.readFileSync(
+      path.join(PRESETS_DIR, 'api-reference.contract.json'),
+      'utf8'
+    ),
+  });
+
+  // 1. Empty repo (no contracts yet, index exists)
+  const emptyDisc = runDocCli(['discover', '--repo', repoA]);
+  assert.equal(emptyDisc.ok, true);
+  assert.equal(emptyDisc.index_exists, true);
+  assert.equal(emptyDisc.count, 0);
+  assert.deepEqual(emptyDisc.contracts, []);
+
+  // 2. Add two contracts under ai-docs/contracts/ and test missing index detection
+  const archDest = path.join(repoA, 'ai-docs/contracts/architecture.contract.json');
+  const runbookDest = path.join(repoA, 'ai-docs/contracts/runbook.contract.json');
+  const detDest = path.join(repoA, 'ai-docs/contracts/det-files.contract.json');
+  fs.mkdirSync(path.dirname(archDest), { recursive: true });
+  fs.copyFileSync(path.join(PRESETS_DIR, 'architecture.contract.json'), archDest);
+  fs.copyFileSync(path.join(PRESETS_DIR, 'runbook.contract.json'), runbookDest);
+  writeJsonFile(detDest, {
+    schema_version: '0.1',
+    id: 'det-files',
+    title: '{{repo.name}} Files',
+    description: 'Lists files.',
+    audience: 'engineers',
+    fact_index_version: '0.3',
+    output: { format: 'markdown', default_path: 'ai-docs/generated/FILES.md', provenance: 'lockfile_only' },
+    requires_taxonomy: {
+      fact_categories: [],
+      optional_fact_categories: [],
+      entity_tags: [],
+      optional_entity_tags: [...DEFAULT_ENTITY_TAGS],
+    },
+    sections: [
+      {
+        id: 'files-list',
+        heading: 'Files',
+        level: 2,
+        mode: 'deterministic',
+        on_empty: 'error',
+        select: { files: { exclude_non_code: true } },
+        render: { template: 'list', source: 'files', sort_by: 'path' },
+      },
+    ],
+  });
+
+  const missingIdxDisc = runDocCli([
+    'discover',
+    '--repo',
+    repoA,
+    '--index',
+    path.join(tmp, 'does-not-exist.json'),
+  ]);
+  assert.equal(missingIdxDisc.ok, true);
+  assert.equal(missingIdxDisc.index_exists, false);
+  assert.equal(missingIdxDisc.count, 3);
+  assert.ok(missingIdxDisc.contracts.every((c) => c.action_hint === 'generate_new'));
+
+  // 3. Generate architecture + det-files, leave runbook ungenerated
+  runDocCli([
+    'prepare',
+    '--contract',
+    archDest,
+    '--index',
+    indexAPath,
+    '--sibling-index',
+    indexBPath,
+  ]);
+  const todoArch = runDocCli([
+    'todo',
+    '--contract',
+    archDest,
+    '--index',
+    indexAPath,
+    '--sibling-index',
+    indexBPath,
+    '--limit',
+    '20',
+    '--max-tokens',
+    '100000',
+  ]);
+  runDocCli(
+    [
+      'patch',
+      '--contract',
+      archDest,
+      '--index',
+      indexAPath,
+      '--sibling-index',
+      indexBPath,
+      '--input',
+      '-',
+    ],
+    { stdin: JSON.stringify(buildValidArchitecturePatch(todoArch.items)) }
+  );
+  runDocCli(['assemble', '--contract', archDest, '--index', indexAPath]);
+
+  runDocCli(['prepare', '--contract', detDest, '--index', indexAPath]);
+  runDocCli(['assemble', '--contract', detDest, '--index', indexAPath]);
+
+  // 4. Modify pricing.js -> update det-files? No, add a new file so det-files becomes update_stale while architecture?
+  //    Wait: adding a new file also affects architecture's files selector, so instead modify det-files output on disk to test drift,
+  //    or check up_to_date first, then drift det-files on disk!
+  const discBeforeDrift = runDocCli([
+    'discover',
+    '--repo',
+    repoA,
+    '--sibling-index',
+    indexBPath,
+  ]);
+  assert.equal(discBeforeDrift.ok, true);
+  assert.equal(discBeforeDrift.count, 3);
+  const byIdBefore = Object.fromEntries(discBeforeDrift.contracts.map((c) => [c.id, c]));
+  assert.equal(byIdBefore['architecture-overview'].action_hint, 'up_to_date');
+  assert.equal(byIdBefore['det-files'].action_hint, 'up_to_date');
+  assert.equal(byIdBefore['operational-runbook'].action_hint, 'generate_new');
+  assert.equal(byIdBefore['operational-runbook'].output_path, 'ai-docs/generated/RUNBOOK.md');
+
+  // Edit det-files generated output on disk -> discover reports update_stale for det-files only
+  fs.writeFileSync(path.join(repoA, 'ai-docs/generated/FILES.md'), '# stale\n', 'utf8');
+  const discAfterDrift = runDocCli([
+    'discover',
+    '--repo',
+    repoA,
+    '--sibling-index',
+    indexBPath,
+  ]);
+  const byIdAfter = Object.fromEntries(discAfterDrift.contracts.map((c) => [c.id, c]));
+  assert.equal(byIdAfter['architecture-overview'].action_hint, 'up_to_date');
+  assert.equal(byIdAfter['det-files'].action_hint, 'update_stale');
+  assert.equal(byIdAfter['operational-runbook'].action_hint, 'generate_new');
+
+  // 5. Explicit --contracts-dir scans custom folder
+  const customDir = path.join(tmp, 'custom-contracts');
+  writeFiles(customDir, {
+    'nested/only-here.contract.json': fs.readFileSync(runbookDest, 'utf8'),
+  });
+  const customDisc = runDocCli([
+    'discover',
+    '--repo',
+    repoA,
+    '--contracts-dir',
+    customDir,
+  ]);
+  assert.equal(customDisc.ok, true);
+  assert.equal(customDisc.count, 1);
+  assert.equal(customDisc.contracts[0].id, 'operational-runbook');
+  assert.equal(customDisc.contracts[0].action_hint, 'generate_new');
+});

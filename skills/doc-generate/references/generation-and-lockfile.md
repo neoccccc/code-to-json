@@ -8,6 +8,9 @@ Formal Lockfile JSON Schema: [doc_lock.schema.json](./doc_lock.schema.json).
 
 Every generated document defaults its Markdown output to `<repo_root>/ai-docs/generated/` (override with `--out`) and stores its provenance, section/input hashes, and cached section Markdown in `<repo_root>/ai-docs/.doc-contracts/<contract.id>.lock.json` (override with `--lock`). When `--index` is omitted, `doc-cli.mjs` defaults to `<repo_root>/ai-docs/fact_index.json`.
 
+When `doc-cli.mjs discover` runs:
+* Scans the repository (or `--contracts-dir`) for `*.contract.json` files while ignoring installed skill presets (`.github/`, `.agents/`, `skills/`), lints each contract, and reports `output_path` and `action_hint` (`generate_new`, `update_stale`, `up_to_date`, or `invalid`) so the user can choose which docs to generate or update.
+
 When `doc-cli.mjs prepare` runs:
 1. **Lint & Taxonomy Check**: Validates the `*.contract.json` spec and verifies `requires_taxonomy` compatibility against `fact_index.json` (`v0.3`).
 2. **Deterministic Rendering**: Evaluates `mode: "deterministic"` sections and `on_empty: "placeholder"` sections directly with zero LLM synthesis.

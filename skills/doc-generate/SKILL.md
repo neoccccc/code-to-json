@@ -15,16 +15,27 @@ Resolve `<skill_dir>` to the directory containing this `SKILL.md` (pure Node.js 
 
 ## Generation Workflow
 
-### Step 1: Prepare Lockfile & Render Deterministic Sections
-Lint the contract, render `deterministic` and `placeholder` sections, reuse unchanged `synthesized` sections, and mark stale/new synthesized sections in `ai-docs/.doc-contracts/<id>.lock.json`:
+### Step 1: Discover Contracts & Confirm With User
+Always explore available contracts and `fact_index.json` state first:
+
+```bash
+node <skill_dir>/scripts/doc-cli.mjs discover --repo <repo_root> [--index <repo_root>/ai-docs/fact_index.json] [--contracts-dir <dir>] [--sibling-index <other/ai-docs/fact_index.json>]
+```
+
+* If `index_exists === false`: inform the user to bootstrap `ai-docs/fact_index.json` with `code-to-json` first and stop.
+* If `count === 0`: tell the user no `*.contract.json` files were found (for example in `ai-docs/contracts/`) and ask whether to create one with `doc-contract` or provide a contract path; wait for their reply.
+* If `count > 0`: present the discovered contracts (`contract_path`, target `output_path`, and `action_hint`: `generate_new`, `update_stale`, `up_to_date`, plus `index_stale_count` if `> 0`) and ask the user which contract(s) to **generate** or **update** (or force-regenerate with `--force`) before running `prepare`. If the user already named a specific contract and action in their request, state the exact contract, target `.md` path, and action (`generate_new` vs. `update_stale`) before proceeding.
+
+### Step 2: Prepare Lockfile & Render Deterministic Sections
+Lint the confirmed contract, render `deterministic` and `placeholder` sections, reuse unchanged `synthesized` sections, and mark stale/new synthesized sections in `ai-docs/.doc-contracts/<id>.lock.json`:
 
 ```bash
 node <skill_dir>/scripts/doc-cli.mjs prepare --contract <repo_root>/ai-docs/contracts/<file>.contract.json [--index <repo_root>/ai-docs/fact_index.json] [--sibling-index <other/ai-docs/fact_index.json>] [--out <repo_root>/ai-docs/generated/<doc>.md] [--force]
 ```
 
-If `index_stale_count > 0`, run `fact-index-update` first unless generating a draft.
+If `index_stale_count > 0`, ask whether to run `fact-index-update` first or proceed with a draft.
 
-### Step 2: Synthesize Pending Sections (`todo` -> `patch`)
+### Step 3: Synthesize Pending Sections (`todo` -> `patch`)
 Loop until `todo.progress.complete === true`:
 
 * **If `recommended_shards === 1`**: fetch batches via `todo`, synthesize each section strictly from its `data`, `format`, `focus`, and `existing_content`, and commit via `patch --partial`:
@@ -49,14 +60,14 @@ EOF
 node <skill_dir>/scripts/doc-cli.mjs patch --contract <repo_root>/ai-docs/contracts/<file>.contract.json [--index <repo_root>/ai-docs/fact_index.json] --input-dir <repo_root>/.doc_work --partial
 ```
 
-### Step 3: Assemble Markdown Document
+### Step 4: Assemble Markdown Document
 Render the final `.md` file (default `<repo_root>/ai-docs/generated/<doc>.md`) from the lockfile, preserving `<!-- doc-contract:manual:start -->` islands and applying `output.provenance`:
 
 ```bash
 node <skill_dir>/scripts/doc-cli.mjs assemble --contract <repo_root>/ai-docs/contracts/<file>.contract.json [--index <repo_root>/ai-docs/fact_index.json] [--out <repo_root>/ai-docs/generated/<doc>.md]
 ```
 
-### Step 4: Strict Validation Gate
+### Step 5: Strict Validation Gate
 **You are done only when `todo.progress.complete === true` and `validate --strict` exits `0` (`"ok": true`):**
 
 ```bash
@@ -65,6 +76,7 @@ node <skill_dir>/scripts/doc-cli.mjs validate --contract <repo_root>/ai-docs/con
 
 ## Rules
 
+* Always run `discover` and confirm the selected contract(s), target `.md` path(s), and action (generate new vs. incremental update) with the user before mutating lockfiles or Markdown files.
 * Mutate the lockfile and target Markdown exclusively through [doc-cli.mjs](./scripts/doc-cli.mjs) (`prepare`, `patch`, `assemble`).
 * Ground every statement, identifier, table cell, and diagram strictly in each `todo` item's `data` payload and `existing_manual_blocks`.
 * Obey `format` constraints (`coverage`, `max_words`, `required_table_columns`, `required_mermaid`) and nest subheadings strictly deeper than `level`.

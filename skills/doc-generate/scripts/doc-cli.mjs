@@ -12,7 +12,9 @@ import {
   applySectionPatch,
   assembleDocument,
   buildTodoBatch,
+  discoverContracts,
   getDocumentStatus,
+  inferRepoRootFromIndex,
   prepareDocument,
   resolveDocPaths,
   validateDocument,
@@ -24,6 +26,12 @@ Usage:
   node doc-cli.mjs <command> [options]
 
 Commands:
+  discover   Discover available *.contract.json files in the repo and report generation/update status
+               --repo <dir>            Repo root to scan (default: inferred from --index or .)
+               --index <file>          Path to repo fact_index.json (default: <repo>/ai-docs/fact_index.json)
+               --contracts-dir <dir>   Optional explicit directory to scan for *.contract.json files
+               --sibling-index <file>  Optional sibling repo fact_index.json (repeatable)
+
   prepare    Lint contract, render deterministic sections, reuse unchanged synthesized
              sections in the lockfile, and mark stale/new sections for synthesis
                --contract <file>       Path to *.contract.json (required)
@@ -179,6 +187,7 @@ function main() {
     allowPositionals: true,
     options: {
       contract: { type: 'string' },
+      'contracts-dir': { type: 'string' },
       index: { type: 'string' },
       'sibling-index': { type: 'string', multiple: true },
       out: { type: 'string' },
@@ -202,6 +211,26 @@ function main() {
   if (values.help) {
     process.stdout.write(HELP_TEXT);
     process.exit(0);
+  }
+
+  if (command === 'discover') {
+    const repoRoot = path.resolve(
+      values.repo || (values.index ? inferRepoRootFromIndex(values.index) : '.')
+    );
+    const indexPath = path.resolve(
+      values.index || path.join(repoRoot, 'ai-docs', 'fact_index.json')
+    );
+    const index = readOptionalJson(indexPath);
+    const siblingIndexes = (values['sibling-index'] || []).map((p) => readJsonFile(p));
+    const result = discoverContracts({
+      repoRoot,
+      indexPath,
+      index,
+      siblingIndexes,
+      contractsDir: values['contracts-dir'] || null,
+    });
+    printJson(result);
+    return;
   }
 
   if (!values.contract) fail('Missing required --contract <file>.');
