@@ -18,29 +18,27 @@ const IGNORED_DIRS = new Set([
   '.fact-index',
   'node_modules',
   '.fact_work',
-  '.lavish',
   'dist',
   'build',
   'coverage',
-  '.next',
-  '.turbo',
   '.cache',
-  'vendor',
-  'out',
-  '.venv',
-  'tmp',
-  '.nyc_output',
-  'storybook-static',
+  '.husky',
+  '.github',
+  'docs',
+  'codescore-output',
+  '.confluence-sync',
+  'ai-docs',
 ]);
 
 const IGNORED_FILES = new Set([
+  'package.json',
   'package-lock.json',
   'pnpm-lock.yaml',
   'yarn.lock',
-  'bun.lockb',
-  'bun.lock',
+  'readme.md',
   '.DS_Store',
 ]);
+const IGNORED_FILES_LOWER = new Set([...IGNORED_FILES].map((f) => f.toLowerCase()));
 
 const CODE_EXTENSIONS = new Set([
   '.js',
@@ -168,7 +166,13 @@ function shouldSkipPath(posixRelPath, excludedRelPath, { includeTests = false } 
     if (posixRelPath.startsWith(prefix)) return true;
   }
   const base = path.posix.basename(posixRelPath);
-  if (IGNORED_FILES.has(base) || base === 'fact_index.json' || base === 'fact-taxonomy.json') return true;
+  if (
+    IGNORED_FILES_LOWER.has(base.toLowerCase()) ||
+    base === 'fact_index.json' ||
+    base === 'fact-taxonomy.json'
+  ) {
+    return true;
+  }
   const parts = posixRelPath.split('/');
   for (let i = 0; i < parts.length - 1; i += 1) {
     if (IGNORED_DIRS.has(parts[i])) return true;

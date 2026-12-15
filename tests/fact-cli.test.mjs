@@ -108,9 +108,10 @@ export class OrderProcessor {
   const index = await scanRepository(tmp);
 
   assert.equal(index.repo.id, 'acme/sample-app');
-  assert.deepEqual(index.repo.languages, ['javascript', 'json']);
-  assert.equal(index.repo.packages[0].name, '@acme/sample-app');
-  assert.equal(index.repo.dependencies[0].name, 'fastify');
+  assert.deepEqual(index.repo.languages, ['javascript']);
+  assert.equal(index.files.some((f) => f.path === 'package.json'), false);
+  assert.deepEqual(index.repo.packages, []);
+  assert.deepEqual(index.repo.dependencies, []);
 
   const serverFile = index.files.find((f) => f.id === 'file:src/server.js');
   assert.ok(serverFile);
@@ -392,6 +393,19 @@ test('multi-repo link connects custom CDK packages, provider/consumer identifier
 
   const fwScan = await scanRepository(repoFramework, { repoId: 'acme/framework-repo' });
   const wfScan = await scanRepository(repoWorkflow, { repoId: 'acme/workflow-repo' });
+  fwScan.repo.packages = [
+    { ecosystem: 'npm', name: '@acme/cdk-framework', version: '3.0.0', path: '.' },
+  ];
+  wfScan.repo.dependencies = [
+    {
+      ecosystem: 'npm',
+      name: '@acme/cdk-framework',
+      version: '^3.0.0',
+      scope: 'runtime',
+      source: 'package.json',
+      resolved_repo: null,
+    },
+  ];
 
   const fwEnriched = applyPatch(fwScan, {
     facts: [
@@ -1991,6 +2005,8 @@ test('Scoped 5 defaults enforce file/symbol tags and evidence-driven coverage ga
 
   const scanned = await scanRepository(tmp, { repoId: 'acme/orders-api' });
   assert.equal(scanned.version, '0.3');
+  assert.equal(scanned.files.some((f) => f.path === 'package.json'), false);
+  scanned.repo.scripts = { build: 'tsc', test: 'node --test' };
   assert.deepEqual(Object.keys(scanned.taxonomy.fact_categories).sort(), [
     'config',
     'data',
@@ -2017,19 +2033,16 @@ test('Scoped 5 defaults enforce file/symbol tags and evidence-driven coverage ga
   // Complete all files & symbols + satisfy evidence-driven coverage gates ONLY (no fact needed for src/utils/!)
   const patched = applyPatch(scanned, {
     file_summaries: {
-      'file:package.json': 'Package manifest and npm scripts.',
       'file:db/schema.sql': 'SQL schema defining orders table.',
       'file:src/app.js': 'Application entrypoint reading PORT.',
       'file:src/utils/format.js': 'String formatting helper.',
     },
     file_details: {
-      'file:package.json': { role: 'Manifest', responsibilities: ['Defines scripts build and test.'] },
       'file:db/schema.sql': { role: 'Database DDL', responsibilities: ['Defines orders table.'] },
       'file:src/app.js': { role: 'App module', responsibilities: ['Reads PORT in createApp().'] },
       'file:src/utils/format.js': { role: 'Utility module', responsibilities: ['Exports fmt().'] },
     },
     file_tags: {
-      'file:package.json': ['operations'],
       'file:db/schema.sql': ['data'],
       'file:src/app.js': ['config', 'interface'],
       'file:src/utils/format.js': ['utility'],
@@ -2073,7 +2086,7 @@ test('Scoped 5 defaults enforce file/symbol tags and evidence-driven coverage ga
         tags: ['operations'],
         statement: 'Build and test npm scripts.',
         data: { commands: { build: 'tsc', test: 'node --test' } },
-        sources: [{ file: 'file:package.json', symbol: null, lines: [1, 1] }],
+        sources: [{ file: 'file:src/app.js', symbol: null, lines: [1, 3] }],
       },
       {
         id: 'fact:data:orders-table',
@@ -2791,4 +2804,40 @@ test('plan and todo --shard split monolithic directories evenly with zero overla
   for (const id of page1Ids) {
     assert.equal(page2Ids.includes(id), false);
   }
+});
+
+test('scan excludes configured IGNORED_DIRS and case-insensitive IGNORED_FILES', async (t) => {
+  const tmp = makeTempDir('ignored-dirs-files');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeFiles(tmp, {
+    'src/main.js': 'export function main() { return 1; }\n',
+    'package.json': '{"name":"ignored-demo","version":"1.0.0","scripts":{"test":"node --test"}}\n',
+    'package-lock.json': '{}\n',
+    'pnpm-lock.yaml': 'lockfileVersion: 9.0\n',
+    'yarn.lock': '# yarn lock\n',
+    'README.md': '# Uppercase Readme\n',
+    'readme.md': '# Lowercase Readme\n',
+    '.DS_Store': 'junk\n',
+    '.husky/pre-commit': 'npm test\n',
+    '.github/workflows/ci.yml': 'name: CI\n',
+    'docs/guide.md': '# Guide\n',
+    'codescore-output/report.json': '{"score":100}\n',
+    '.confluence-sync/state.json': '{"synced":true}\n',
+    'ai-docs/summary.md': '# AI Docs\n',
+    'dist/bundle.js': 'export const b = 1;\n',
+    'build/out.js': 'export const o = 1;\n',
+    'coverage/lcov.info': 'TN:\n',
+    '.cache/cache.json': '{}\n',
+    'sub/package.json': '{"name":"sub"}\n',
+  });
+
+  const scanned = await scanRepository(tmp, { repoId: 'acme/ignored-demo' });
+  assert.deepEqual(
+    scanned.files.map((f) => f.path),
+    ['src/main.js']
+  );
+  assert.deepEqual(scanned.repo.packages, []);
+  assert.deepEqual(scanned.repo.dependencies, []);
+  assert.deepEqual(scanned.repo.scripts, {});
 });

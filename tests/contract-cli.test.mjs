@@ -293,6 +293,9 @@ test('4. --source-index leak detection catches leaked repo, package, symbol, fil
   });
 
   const index = await scanRepository(tmp, { repoId: 'acme/widget-ledger' });
+  index.repo.packages = [
+    { ecosystem: 'npm', name: '@acme/widget-ledger', version: '1.0.0', path: '.' },
+  ];
   const indexPath = path.join(tmp, 'fact_index.json');
   fs.writeFileSync(indexPath, JSON.stringify(index, null, 2));
 
@@ -672,7 +675,7 @@ export function handleCreateOrder(req) {
         tags: ['operations'],
         statement: 'Defines test and start scripts.',
         data: { commands: { test: 'node --test', start: 'node src/api/server.js' } },
-        sources: [{ file: 'file:package.json', symbol: null, lines: [1, 8] }],
+        sources: [{ file: 'file:src/api/server.js', symbol: null, lines: [1, 7] }],
       },
       {
         id: 'fact:data:orders-table',
@@ -727,7 +730,7 @@ export function handleCreateOrder(req) {
   const subsystems = archPrevA.sections.find((s) => s.id === 'subsystem-boundaries');
   assert.deepEqual(
     subsystems.instances.map((i) => i.group),
-    ['.root', 'db', 'src/api', 'src/domain']
+    ['db', 'src/api', 'src/domain']
   );
 
   const flows = archPrevA.sections.find((s) => s.id === 'core-flows');
