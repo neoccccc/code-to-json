@@ -15,24 +15,40 @@ Resolve `<skill_dir>` to the directory containing this `SKILL.md` (pure Node.js 
 
 ## Workflow
 
-### Step 1: Initialize from a Preset or Blank Scaffold
-Inspect built-in presets, then initialize a contract from a preset or a blank scaffold:
+### Step 1: Choose Starting Path
+If the user already named a preset, an example document, or a target outline, proceed directly to Step 2. Otherwise, list the built-in presets and ask the user to choose one path:
 
 ```bash
 node <skill_dir>/scripts/contract-cli.mjs list-presets
+```
+
+1. **Use a preset as-is** — pick one of the listed presets and write it to `<dest.contract.json>`.
+2. **Customize a preset** — pick a preset as a starting point, then add, remove, or adjust sections.
+3. **Create a custom contract step by step** — build from scratch or generalize an existing example document.
+
+### Step 2: Initialize & Confirm Design Decisions
+Initialize the starting contract from the chosen preset or a blank scaffold:
+
+```bash
 node <skill_dir>/scripts/contract-cli.mjs init --preset <name> --out <dest.contract.json>
 # or
 node <skill_dir>/scripts/contract-cli.mjs init --blank --id <kebab-id> --title "{{repo.name}} <Title>" --out-doc docs/<NAME>.md --out <dest.contract.json>
 ```
 
-### Step 2: Author or Customize Sections
-When adapting a preset, converting an example document, or building a custom contract, read [contract-spec.md](./references/contract-spec.md) and apply these portable authoring rules:
+When **customizing a preset** or **creating step by step**, read [contract-spec.md](./references/contract-spec.md) and confirm any unspecified choices concisely with the user before writing sections:
+
+1. **Doc identity**: purpose, audience, destination `*.contract.json` path, and output `.md` path (keep `output.provenance` as `"lockfile_only"` unless requested otherwise).
+2. **Section outline**: propose sections mapped to `v0.3` primitives (`deterministic` tables vs. `synthesized` narratives/Mermaid, `repeat_by`, `on_empty`, optional `focus`) and confirm the outline.
+3. **Taxonomy & verification**: confirm default Scoped 5 + 8 tags vs. a custom `fact-taxonomy.json`, plus any `fact_index.json` / sibling indexes for leak checking and preview.
+
+### Step 3: Author Portable Sections
+When writing or editing sections in `<dest.contract.json>`:
 
 * **Bind solely to `v0.3` schema primitives** (`repo`, `facts`, `symbols`, `files`, `expand`, `repeat_by`) so concrete `file:`/`sym:`/`fact:` IDs live exclusively in each target repo's downstream lockfile.
 * **Declare every used category and tag** in `requires_taxonomy` (`fact_categories`, `optional_fact_categories`, `entity_tags`, `optional_entity_tags`).
-* **Generalize repo nouns** with `{{repo.name}}` in `title` and `{{group}}` in repeated headings, set `on_empty` deliberately, keep `output.provenance` as `"lockfile_only"` unless requested otherwise, and reserve `focus` for semantic intent narrower than `entity_tags`.
+* **Generalize repo nouns** with `{{repo.name}}` in `title` and `{{group}}` in repeated headings, and reserve `focus` for semantic intent narrower than `entity_tags`.
 
-### Step 3: Lint for Portability & Leaks
+### Step 4: Lint for Portability & Leaks
 Validate schema rules, taxonomy consistency, and zero-ID/zero-path portability (pass `--source-index` whenever authoring from an example repo, and `--taxonomy` when targeting custom categories/tags):
 
 ```bash
@@ -41,7 +57,7 @@ node <skill_dir>/scripts/contract-cli.mjs lint --contract <dest.contract.json> [
 
 Fix every reported error and re-run until `lint` exits `0` (`"ok": true`).
 
-### Step 4: Preview Against `fact_index.json`
+### Step 5: Preview Against `fact_index.json`
 When a target `fact_index.json` (`v0.3`) is available, dry-run selectors, graph expansion, `repeat_by` buckets, and taxonomy compatibility:
 
 ```bash
