@@ -1,0 +1,142 @@
+{
+  "schema_version": "0.1",
+  "id": "developer-onboarding",
+  "title": "{{repo.name}} Developer Onboarding Guide",
+  "description": "Portable onboarding handbook helping new engineers set up the repository, understand the directory layout, trace key flows, and learn domain/state patterns.",
+  "audience": "new contributors and onboarding engineers",
+  "fact_index_version": "0.3",
+  "output": {
+    "format": "markdown",
+    "default_path": "docs/ONBOARDING.md",
+    "provenance": "lockfile_only"
+  },
+  "requires_taxonomy": {
+    "fact_categories": ["operations", "config"],
+    "optional_fact_categories": ["flow"],
+    "entity_tags": ["domain", "state"],
+    "optional_entity_tags": ["interface", "utility"]
+  },
+  "sections": [
+    {
+      "id": "repo-overview",
+      "heading": "Repository Overview",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "error",
+      "allow_manual_blocks": true,
+      "select": {
+        "repo": ["metadata", "packages", "dependencies:runtime"],
+        "files": {
+          "exclude_non_code": true,
+          "detail_fields": ["role"]
+        }
+      },
+      "format": {
+        "coverage": "highlight",
+        "max_words": 220,
+        "instructions": "Give a clear orientation to what this repository does, primary languages, packages, and runtime dependencies."
+      }
+    },
+    {
+      "id": "local-setup-scripts",
+      "heading": "Local Development & Test Commands",
+      "level": 2,
+      "mode": "deterministic",
+      "on_empty": "placeholder",
+      "empty_message": "No runnable scripts were detected in this repository.",
+      "select": {
+        "repo": ["scripts"],
+        "facts": {
+          "categories": ["operations"]
+        }
+      },
+      "render": {
+        "template": "scripts_table",
+        "source": "facts",
+        "sort_by": "id"
+      }
+    },
+    {
+      "id": "env-setup",
+      "heading": "Required Environment Configuration",
+      "level": 2,
+      "mode": "deterministic",
+      "on_empty": "placeholder",
+      "empty_message": "No environment variables are required to run this repository.",
+      "select": {
+        "facts": {
+          "categories": ["config"]
+        }
+      },
+      "render": {
+        "template": "env_table",
+        "source": "facts",
+        "sort_by": "id"
+      }
+    },
+    {
+      "id": "codebase-map",
+      "heading": "Directory Walkthrough: {{group}}",
+      "level": 2,
+      "mode": "synthesized",
+      "repeat_by": "top_level_dir",
+      "on_empty": "omit",
+      "select": {
+        "files": {
+          "exclude_non_code": true,
+          "detail_fields": ["role", "responsibilities", "internal_flow"]
+        },
+        "symbols": {
+          "exported": true,
+          "detail_fields": ["purpose"]
+        }
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "instructions": "Explain what lives in this directory, its key exported symbols, and how files relate via imports."
+      }
+    },
+    {
+      "id": "key-execution-flows",
+      "heading": "Key Execution Flows",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "facts": {
+          "categories": ["flow"]
+        }
+      },
+      "expand": {
+        "follow_sources": true,
+        "follow_data_refs": true
+      },
+      "format": {
+        "coverage": "highlight",
+        "instructions": "Walk through the main end-to-end execution flows so a newcomer knows where requests or commands start and finish."
+      }
+    },
+    {
+      "id": "domain-and-state-guide",
+      "heading": "Core Domain Concepts & State Management",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "files": {
+          "tags_any": ["domain", "state"],
+          "exclude_non_code": true,
+          "detail_fields": ["role", "responsibilities"]
+        },
+        "symbols": {
+          "tags_any": ["domain", "state"],
+          "detail_fields": ["purpose", "state", "invariants"]
+        }
+      },
+      "format": {
+        "coverage": "highlight",
+        "instructions": "Summarize the central domain rules, stateful stores, and invariants a developer must preserve when making changes."
+      }
+    }
+  ]
+}

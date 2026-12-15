@@ -1,0 +1,180 @@
+{
+  "schema_version": "0.1",
+  "id": "architecture-overview",
+  "title": "{{repo.name}} Architecture",
+  "description": "Portable system architecture specification covering subsystem boundaries, external interfaces, execution flows, state/security posture, runtime config, and cross-repo links.",
+  "audience": "software engineers and architects",
+  "fact_index_version": "0.3",
+  "output": {
+    "format": "markdown",
+    "default_path": "docs/ARCHITECTURE.md",
+    "provenance": "lockfile_only"
+  },
+  "requires_taxonomy": {
+    "fact_categories": ["interface", "flow", "config"],
+    "optional_fact_categories": ["data"],
+    "entity_tags": ["state", "security"],
+    "optional_entity_tags": ["domain", "interface"]
+  },
+  "sections": [
+    {
+      "id": "system-overview",
+      "heading": "System Overview",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "error",
+      "allow_manual_blocks": true,
+      "select": {
+        "repo": ["metadata", "packages"],
+        "files": {
+          "exclude_non_code": true,
+          "detail_fields": ["role", "responsibilities"]
+        },
+        "facts": {
+          "linkable_only": true,
+          "role": "provider"
+        }
+      },
+      "expand": {
+        "follow_sources": true
+      },
+      "format": {
+        "coverage": "highlight",
+        "max_words": 260,
+        "required_mermaid": "flowchart",
+        "instructions": "Summarize the repository purpose, runtime stack, packages, and top-level component boundaries, accompanied by a Mermaid flowchart showing primary subsystems and external boundaries."
+      }
+    },
+    {
+      "id": "subsystem-boundaries",
+      "heading": "Subsystem: {{group}}",
+      "level": 2,
+      "mode": "synthesized",
+      "repeat_by": "top_level_dir",
+      "on_empty": "omit",
+      "select": {
+        "files": {
+          "exclude_non_code": true,
+          "detail_fields": ["role", "responsibilities", "side_effects", "internal_flow"]
+        }
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "instructions": "Explain this directory's responsibilities, internal control flow, inter-module imports/exports, side effects, and entity tags based strictly on file summaries and details."
+      }
+    },
+    {
+      "id": "external-interfaces",
+      "heading": "External Interfaces ({{group}})",
+      "level": 2,
+      "mode": "synthesized",
+      "repeat_by": "fact_channel",
+      "on_empty": "omit",
+      "select": {
+        "facts": {
+          "linkable_only": true,
+          "role": "provider"
+        }
+      },
+      "expand": {
+        "follow_sources": true,
+        "follow_data_refs": true
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "required_table_columns": ["Identifier", "Inputs", "Outputs", "Errors / Side Effects"],
+        "instructions": "Document every exposed boundary in this channel in a structured table using verbatim identifiers, parameter semantics, outputs, and error conditions from hydrated symbols."
+      }
+    },
+    {
+      "id": "core-flows",
+      "heading": "Execution Flow: {{group}}",
+      "level": 2,
+      "mode": "synthesized",
+      "repeat_by": "fact",
+      "on_empty": "omit",
+      "select": {
+        "facts": {
+          "categories": ["flow"]
+        }
+      },
+      "expand": {
+        "follow_sources": true,
+        "follow_data_refs": true,
+        "call_depth": 1
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "required_mermaid": "sequenceDiagram",
+        "instructions": "Trace the trigger, ordered execution steps, side effects, and failure branches across called symbols using a Mermaid sequenceDiagram."
+      }
+    },
+    {
+      "id": "state-persistence-security",
+      "heading": "State, Persistence, and Security Boundaries",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "facts": {
+          "categories": ["data"]
+        },
+        "files": {
+          "tags_any": ["state", "security"],
+          "exclude_non_code": true,
+          "detail_fields": ["role", "responsibilities", "side_effects"]
+        },
+        "symbols": {
+          "tags_any": ["state", "security"],
+          "detail_fields": ["purpose", "state", "invariants", "side_effects", "errors"]
+        }
+      },
+      "expand": {
+        "follow_sources": true
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "instructions": "Describe persistent storage schemas, stateful components, and security/validation invariants."
+      }
+    },
+    {
+      "id": "env-configuration",
+      "heading": "Configuration & Environment Variables",
+      "level": 2,
+      "mode": "deterministic",
+      "on_empty": "placeholder",
+      "empty_message": "This repository defines no configuration or environment variable facts.",
+      "select": {
+        "facts": {
+          "categories": ["config"]
+        }
+      },
+      "render": {
+        "template": "env_table",
+        "source": "facts",
+        "sort_by": "id"
+      }
+    },
+    {
+      "id": "cross-repo-links",
+      "heading": "Cross-Repository Dependencies & Interface Links",
+      "level": 2,
+      "mode": "deterministic",
+      "on_empty": "omit",
+      "select": {
+        "repo": ["dependencies:resolved_repo_only"],
+        "facts": {
+          "has_links": true
+        }
+      },
+      "expand": {
+        "follow_links": true
+      },
+      "render": {
+        "template": "linked_repo_table",
+        "source": "facts",
+        "sort_by": "id"
+      }
+    }
+  ]
+}

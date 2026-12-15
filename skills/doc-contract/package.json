@@ -1,0 +1,10 @@
+{
+  "name": "doc-contract-skill",
+  "version": "0.1.0",
+  "description": "Self-contained portable Document Contract authoring, linting, and preview skill for fact_index.json v0.3.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

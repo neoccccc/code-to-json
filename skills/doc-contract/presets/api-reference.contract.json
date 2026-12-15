@@ -1,0 +1,144 @@
+{
+  "schema_version": "0.1",
+  "id": "api-reference",
+  "title": "{{repo.name}} API Reference",
+  "description": "Portable API and public module reference combining linkable provider boundaries with exported callable signatures, types, errors, and security checks.",
+  "audience": "API consumers and integrating developers",
+  "fact_index_version": "0.3",
+  "output": {
+    "format": "markdown",
+    "default_path": "docs/API.md",
+    "provenance": "lockfile_only"
+  },
+  "requires_taxonomy": {
+    "fact_categories": ["interface"],
+    "optional_fact_categories": [],
+    "entity_tags": ["interface", "security"],
+    "optional_entity_tags": ["domain", "data"]
+  },
+  "sections": [
+    {
+      "id": "entrypoints",
+      "heading": "API Entrypoints & Packages",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "error",
+      "allow_manual_blocks": true,
+      "select": {
+        "repo": ["metadata", "packages"],
+        "files": {
+          "tags_any": ["interface"],
+          "exclude_non_code": true,
+          "detail_fields": ["role", "responsibilities"]
+        }
+      },
+      "format": {
+        "coverage": "highlight",
+        "max_words": 200,
+        "instructions": "Introduce the exposed packages, entry modules, and interface files."
+      }
+    },
+    {
+      "id": "external-contracts",
+      "heading": "External Contracts ({{group}})",
+      "level": 2,
+      "mode": "synthesized",
+      "repeat_by": "fact_channel",
+      "on_empty": "omit",
+      "select": {
+        "facts": {
+          "linkable_only": true,
+          "role": "provider"
+        }
+      },
+      "expand": {
+        "follow_sources": true,
+        "follow_data_refs": true
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "required_table_columns": ["Identifier", "Inputs", "Outputs", "Behavior / Notes"],
+        "instructions": "Document every provider boundary in this channel using exact identifiers, request/input parameters, response/output shapes, and documented constraints."
+      }
+    },
+    {
+      "id": "exported-signatures",
+      "heading": "Exported Symbol Index",
+      "level": 2,
+      "mode": "deterministic",
+      "on_empty": "placeholder",
+      "empty_message": "No exported functions, classes, or methods were detected.",
+      "select": {
+        "symbols": {
+          "exported": true,
+          "kinds": ["function", "class", "method", "constructor"]
+        }
+      },
+      "render": {
+        "template": "signature_index",
+        "source": "symbols",
+        "sort_by": "qualified_name"
+      }
+    },
+    {
+      "id": "exported-callables-guide",
+      "heading": "Module API Details: {{group}}",
+      "level": 2,
+      "mode": "synthesized",
+      "repeat_by": "top_level_dir",
+      "on_empty": "omit",
+      "select": {
+        "symbols": {
+          "exported": true,
+          "kinds": ["function", "class", "method", "constructor"],
+          "detail_fields": ["purpose", "behavior", "inputs", "outputs", "side_effects", "errors"]
+        }
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "instructions": "Document every exported callable and class in this module using its exact signature, parameter types/defaults, return value, side effects, and thrown errors."
+      }
+    },
+    {
+      "id": "exported-types",
+      "heading": "Exported Types, Interfaces, and Enums",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "symbols": {
+          "exported": true,
+          "kinds": ["interface", "type", "enum"],
+          "detail_fields": ["purpose", "fields", "invariants", "edge_cases"]
+        }
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "instructions": "Document each exported type, interface, and enum with its fields, member semantics, and invariants."
+      }
+    },
+    {
+      "id": "errors-and-security",
+      "heading": "Error Conditions & Security Boundaries",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "symbols": {
+          "exported": true,
+          "has_throws": true,
+          "detail_fields": ["purpose", "errors", "edge_cases"]
+        },
+        "files": {
+          "tags_any": ["security"],
+          "exclude_non_code": true,
+          "detail_fields": ["role", "responsibilities"]
+        }
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "instructions": "List exported error conditions, failure modes, and security/validation checks."
+      }
+    }
+  ]
+}

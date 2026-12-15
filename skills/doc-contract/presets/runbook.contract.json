@@ -1,0 +1,171 @@
+{
+  "schema_version": "0.1",
+  "id": "operational-runbook",
+  "title": "{{repo.name}} Operational Runbook",
+  "description": "Portable operational runbook covering runtime dependencies, environment configuration, operational scripts, downstream integrations, failure modes, and security controls.",
+  "audience": "SREs, DevOps, and on-call engineers",
+  "fact_index_version": "0.3",
+  "output": {
+    "format": "markdown",
+    "default_path": "docs/RUNBOOK.md",
+    "provenance": "lockfile_only"
+  },
+  "requires_taxonomy": {
+    "fact_categories": ["config", "operations"],
+    "optional_fact_categories": ["interface", "flow"],
+    "entity_tags": ["operations", "security"],
+    "optional_entity_tags": ["config", "state"]
+  },
+  "sections": [
+    {
+      "id": "runtime-and-dependencies",
+      "heading": "Runtime & Production Dependencies",
+      "level": 2,
+      "mode": "deterministic",
+      "on_empty": "placeholder",
+      "empty_message": "No runtime package dependencies are declared.",
+      "select": {
+        "repo": ["metadata", "packages", "dependencies:runtime"]
+      },
+      "render": {
+        "template": "dependencies_table",
+        "source": "repo",
+        "sort_by": "name"
+      }
+    },
+    {
+      "id": "environment-variables",
+      "heading": "Environment Variables",
+      "level": 2,
+      "mode": "deterministic",
+      "on_empty": "placeholder",
+      "empty_message": "No environment variables are read by this repository.",
+      "select": {
+        "facts": {
+          "categories": ["config"]
+        }
+      },
+      "render": {
+        "template": "env_table",
+        "source": "facts",
+        "sort_by": "id"
+      }
+    },
+    {
+      "id": "operational-scripts",
+      "heading": "Runnable Scripts & Commands",
+      "level": 2,
+      "mode": "deterministic",
+      "on_empty": "placeholder",
+      "empty_message": "No runnable scripts or operational commands were detected.",
+      "select": {
+        "repo": ["scripts"],
+        "facts": {
+          "categories": ["operations"]
+        }
+      },
+      "render": {
+        "template": "scripts_table",
+        "source": "facts",
+        "sort_by": "id"
+      }
+    },
+    {
+      "id": "operational-procedures",
+      "heading": "Build, Deployment & Maintenance Procedures",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "allow_manual_blocks": true,
+      "select": {
+        "facts": {
+          "categories": ["operations"]
+        },
+        "files": {
+          "tags_any": ["operations"],
+          "exclude_non_code": true,
+          "detail_fields": ["role", "responsibilities", "side_effects"]
+        }
+      },
+      "expand": {
+        "follow_sources": true
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "instructions": "Explain how to build, test, deploy, and operate the service using exact commands and configuration files from operational facts."
+      }
+    },
+    {
+      "id": "downstream-dependencies",
+      "heading": "Downstream Services & Outbound Integrations",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "facts": {
+          "linkable_only": true,
+          "role": "consumer"
+        }
+      },
+      "expand": {
+        "follow_sources": true,
+        "follow_links": true
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "required_table_columns": ["Channel", "Target Identifiers", "Linked Repo", "Failure Impact"],
+        "instructions": "Document outbound integrations, linked upstream provider repositories, and failure impact when unavailable."
+      }
+    },
+    {
+      "id": "failure-modes-and-side-effects",
+      "heading": "Failure Modes, Throws & Side Effects",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "symbols": {
+          "has_throws": true,
+          "detail_fields": ["purpose", "errors", "side_effects", "edge_cases"]
+        },
+        "files": {
+          "has_side_effects": true,
+          "exclude_non_code": true,
+          "detail_fields": ["role", "side_effects"]
+        },
+        "facts": {
+          "categories": ["flow"]
+        }
+      },
+      "expand": {
+        "follow_sources": true
+      },
+      "format": {
+        "coverage": "highlight",
+        "instructions": "Summarize critical thrown errors, I/O or state side effects, and affected execution flows for troubleshooting."
+      }
+    },
+    {
+      "id": "security-controls",
+      "heading": "Security & Validation Controls",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "files": {
+          "tags_any": ["security"],
+          "exclude_non_code": true,
+          "detail_fields": ["role", "responsibilities"]
+        },
+        "symbols": {
+          "tags_any": ["security"],
+          "detail_fields": ["purpose", "behavior", "errors", "invariants"]
+        }
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "instructions": "Document authentication, authorization, input validation, and access-control enforcement."
+      }
+    }
+  ]
+}

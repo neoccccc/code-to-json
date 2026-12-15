@@ -1,0 +1,103 @@
+{
+  "schema_version": "0.1",
+  "id": "data-dictionary",
+  "title": "{{repo.name}} Data Dictionary",
+  "description": "Portable data dictionary combining persistent/external schema facts with code-level interfaces, types, enums, stateful stores, and validation invariants.",
+  "audience": "engineers, data engineers, and API integrators",
+  "fact_index_version": "0.3",
+  "output": {
+    "format": "markdown",
+    "default_path": "docs/DATA_DICTIONARY.md",
+    "provenance": "lockfile_only"
+  },
+  "requires_taxonomy": {
+    "fact_categories": ["data"],
+    "optional_fact_categories": [],
+    "entity_tags": ["data", "domain", "state", "security"],
+    "optional_entity_tags": []
+  },
+  "sections": [
+    {
+      "id": "persistent-schemas",
+      "heading": "Persistent & External Schemas",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "placeholder",
+      "empty_message": "No persistent database tables or external schema files were detected.",
+      "allow_manual_blocks": true,
+      "select": {
+        "facts": {
+          "categories": ["data"]
+        }
+      },
+      "expand": {
+        "follow_sources": true
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "required_table_columns": ["Schema / Table", "Format", "Fields", "Source"],
+        "instructions": "Document every persistent store and non-JS/external schema (SQL, Prisma, GraphQL, Protobuf, JSON Schema) with exact field names, formats, and constraints."
+      }
+    },
+    {
+      "id": "code-data-models",
+      "heading": "Code-Level Interfaces, Types & Enums",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "symbols": {
+          "kinds": ["interface", "type", "enum"],
+          "tags_any": ["data", "domain"],
+          "detail_fields": ["purpose", "fields", "invariants", "edge_cases"]
+        }
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "required_table_columns": ["Model", "Kind", "Fields / Members", "Invariants"],
+        "instructions": "Document code-defined interfaces, type aliases, and enums tagged with data or domain using their exact symbol details."
+      }
+    },
+    {
+      "id": "stateful-stores",
+      "heading": "Stateful Classes & Storage Abstractions",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "symbols": {
+          "kinds": ["class"],
+          "tags_any": ["state", "data"],
+          "detail_fields": ["purpose", "state", "fields", "invariants", "side_effects"]
+        }
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "instructions": "Document stateful classes, caches, and storage wrappers including internal state fields and persistence side effects."
+      }
+    },
+    {
+      "id": "validation-and-invariants",
+      "heading": "Data Validation & Invariants",
+      "level": 2,
+      "mode": "synthesized",
+      "on_empty": "omit",
+      "select": {
+        "symbols": {
+          "tags_any": ["data", "security"],
+          "has_invariants": true,
+          "detail_fields": ["purpose", "invariants", "errors", "edge_cases"]
+        },
+        "files": {
+          "tags_any": ["data"],
+          "exclude_non_code": true,
+          "detail_fields": ["role", "responsibilities"]
+        }
+      },
+      "format": {
+        "coverage": "exhaustive",
+        "instructions": "Summarize data invariants, schema validation rules, and error conditions enforced on invalid payloads."
+      }
+    }
+  ]
+}

@@ -1,0 +1,347 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://code-to-json.local/schemas/doc_contract.schema.json",
+  "title": "Portable Document Contract (v0.1 for fact_index v0.3)",
+  "description": "ID-free, repo-portable contract specifying document structure, Level 1 fact_index.json v0.3 selectors, Level 2 semantic focus, and deterministic rendering.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "title",
+    "description",
+    "audience",
+    "fact_index_version",
+    "output",
+    "requires_taxonomy",
+    "sections"
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema_version": { "type": "string", "const": "0.1" },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "title": { "type": "string", "minLength": 1 },
+    "description": { "type": "string", "minLength": 1 },
+    "audience": { "type": "string", "minLength": 1 },
+    "fact_index_version": { "type": "string", "const": "0.3" },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "default_path", "provenance"],
+      "properties": {
+        "format": { "type": "string", "const": "markdown" },
+        "default_path": {
+          "type": "string",
+          "minLength": 4,
+          "pattern": "^(?!/|[A-Za-z]:)(?!.*\\.\\.).+\\.md$"
+        },
+        "provenance": {
+          "type": "string",
+          "enum": ["lockfile_only", "footnote", "inline"],
+          "default": "lockfile_only"
+        }
+      }
+    },
+    "requires_taxonomy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fact_categories", "entity_tags"],
+      "properties": {
+        "fact_categories": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+        },
+        "optional_fact_categories": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+        },
+        "entity_tags": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+        },
+        "optional_entity_tags": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+        }
+      }
+    },
+    "sections": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "heading", "level", "mode", "on_empty", "select"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+          "heading": { "type": "string", "minLength": 1 },
+          "level": { "type": "integer", "minimum": 2, "maximum": 4 },
+          "mode": { "type": "string", "enum": ["deterministic", "synthesized"] },
+          "on_empty": { "type": "string", "enum": ["omit", "placeholder", "error"] },
+          "empty_message": { "type": "string", "minLength": 1 },
+          "repeat_by": {
+            "type": "string",
+            "enum": [
+              "none",
+              "top_level_dir",
+              "fact",
+              "fact_channel",
+              "entity_tag",
+              "package",
+              "linked_repo"
+            ],
+            "default": "none"
+          },
+          "allow_manual_blocks": { "type": "boolean", "default": false },
+          "select": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "repo": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "metadata",
+                    "packages",
+                    "scripts",
+                    "dependencies:all",
+                    "dependencies:runtime",
+                    "dependencies:dev",
+                    "dependencies:peer",
+                    "dependencies:optional",
+                    "dependencies:resolved_repo_only"
+                  ]
+                }
+              },
+              "facts": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "categories": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                  },
+                  "linkable_only": { "type": "boolean" },
+                  "role": { "type": "string", "enum": ["provider", "consumer"] },
+                  "has_links": { "type": "boolean" },
+                  "tags_any": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                  },
+                  "tags_all": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                  },
+                  "tags_none": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                  }
+                }
+              },
+              "symbols": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "exported": { "type": "boolean" },
+                  "kinds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "function",
+                        "method",
+                        "constructor",
+                        "class",
+                        "constant",
+                        "variable",
+                        "property",
+                        "interface",
+                        "type",
+                        "enum",
+                        "namespace"
+                      ]
+                    }
+                  },
+                  "tags_any": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                  },
+                  "tags_all": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                  },
+                  "tags_none": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                  },
+                  "has_throws": { "type": "boolean" },
+                  "has_env_keys": { "type": "boolean" },
+                  "has_invariants": { "type": "boolean" },
+                  "has_side_effects": { "type": "boolean" },
+                  "min_branches": { "type": "integer", "minimum": 0 },
+                  "detail_fields": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "purpose",
+                        "behavior",
+                        "inputs",
+                        "outputs",
+                        "side_effects",
+                        "errors",
+                        "edge_cases",
+                        "fields",
+                        "state",
+                        "invariants"
+                      ]
+                    }
+                  }
+                }
+              },
+              "files": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "languages": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "minLength": 1 }
+                  },
+                  "tags_any": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                  },
+                  "tags_all": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                  },
+                  "tags_none": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                  },
+                  "has_env_keys": { "type": "boolean" },
+                  "has_side_effects": { "type": "boolean" },
+                  "exclude_non_code": { "type": "boolean" },
+                  "detail_fields": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "role",
+                        "responsibilities",
+                        "side_effects",
+                        "internal_flow",
+                        "notes"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expand": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "follow_sources": { "type": "boolean" },
+              "follow_data_refs": { "type": "boolean" },
+              "call_depth": { "type": "integer", "minimum": 0, "maximum": 2 },
+              "follow_links": { "type": "boolean" }
+            }
+          },
+          "focus": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["include"],
+            "properties": {
+              "include": { "type": "string", "minLength": 1 },
+              "exclude": { "type": "string", "minLength": 1 }
+            }
+          },
+          "render": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["template"],
+            "properties": {
+              "template": {
+                "type": "string",
+                "enum": [
+                  "table",
+                  "list",
+                  "signature_index",
+                  "scripts_table",
+                  "dependencies_table",
+                  "env_table",
+                  "linked_repo_table"
+                ]
+              },
+              "source": {
+                "type": "string",
+                "enum": ["repo", "facts", "symbols", "files"]
+              },
+              "columns": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["header", "from"],
+                  "properties": {
+                    "header": { "type": "string", "minLength": 1 },
+                    "from": { "type": "string", "minLength": 1 }
+                  }
+                }
+              },
+              "sort_by": { "type": "string", "minLength": 1 }
+            }
+          },
+          "format": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["coverage", "instructions"],
+            "properties": {
+              "coverage": { "type": "string", "enum": ["exhaustive", "highlight"] },
+              "instructions": { "type": "string", "minLength": 1 },
+              "max_words": { "type": "integer", "minimum": 20 },
+              "required_table_columns": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "required_mermaid": {
+                "type": "string",
+                "enum": [
+                  "flowchart",
+                  "sequenceDiagram",
+                  "erDiagram",
+                  "classDiagram",
+                  "stateDiagram-v2"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
