@@ -26,6 +26,7 @@ flowchart LR
 All objects enforce `additionalProperties: false` except `facts[].data`.
 
 ### 2.1 Canonical ID Grammar
+
 | Entity | Format | Examples |
 | :--- | :--- | :--- |
 | **Repo** | `<org>/<repo>` (from git remote) or `<dir-name>` | `acme/order-service` |
@@ -220,11 +221,11 @@ All objects enforce `additionalProperties: false` except `facts[].data`.
 
 | Category | Required `data` Keys & Type Specs | Optional `data` Keys | `linkable` | `require_coverage` | Scope Boundary |
 | :--- | :--- | :--- | :---: | :--- | :--- |
-| `interface` | `role`: `enum:provider\|consumer`, `channel`: `string`, `identifiers`: `string[]` | `inputs`, `outputs`, `callback_identifiers`, `values` | `true` | `[]` | External boundaries (HTTP/RPC routes, CLI commands, queues/topics, SDK APIs, infra constructs) |
+| `interface` | `role`: `enum` (`"provider"` or `"consumer"`), `channel`: `string`, `identifiers`: `string[]` | `inputs`, `outputs`, `callback_identifiers`, `values` | `true` | `[]` | External boundaries (HTTP/RPC routes, CLI commands, queues/topics, SDK APIs, infra constructs) |
 | `flow` | `trigger`: `string`, `steps`: `string[]` | `outputs`, `values` | `false` | `[]` | Multi-step execution pipelines referencing concrete `sym:`/`fact:` IDs |
 | `config` | `keys`: `string[]` | `defaults`, `required`, `values` | `false` | `["env_keys"]` | Runtime `process.env.*` variables and config keys with literal defaults |
-| `operations` | `commands`: `object\|string[]` | `files`, `values` | `false` | `["scripts"]` | Runnable npm/CLI scripts, build/test/deploy/CI workflows, Dockerfiles, Makefiles |
-| `data` | `name`: `string`, `fields`: `object\|array` | `format`, `values` | `false` | `["schema_files"]` | Persistent stores & non-JS schemas (`.sql`, `.prisma`, `.graphql`, `.proto`, `*.schema.json`); TS types stay in `symbols[]` |
+| `operations` | `commands`: `object` or `string[]` | `files`, `values` | `false` | `["scripts"]` | Runnable npm/CLI scripts, build/test/deploy/CI workflows, Dockerfiles, Makefiles |
+| `data` | `name`: `string`, `fields`: `object` or `array` | `format`, `values` | `false` | `["schema_files"]` | Persistent stores & non-JS schemas (`.sql`, `.prisma`, `.graphql`, `.proto`, `*.schema.json`); TS types stay in `symbols[]` |
 
 **Default `entity_tags`** (`mode: "strict"`, `required_on_files: true`, `required_on_symbols: true`):
 `config`, `data`, `domain`, `interface`, `operations`, `security`, `state`, `utility`.

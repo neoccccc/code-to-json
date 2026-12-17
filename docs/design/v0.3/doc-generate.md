@@ -113,10 +113,10 @@ Scans `<repo_root>` (or `--contracts-dir`) for `*.contract.json` files while aut
 | :--- | :--- | :--- |
 | `table` | Custom GFM table from `render.columns` (`header` + `from`) sorted by `render.sort_by` | Supports any `v0.3` path on `repo`, `facts`, `symbols`, or `files`; falls back to sensible defaults if `columns` omitted |
 | `list` | Sorted Markdown bullet list | Formats `render.source` entries (or custom `columns`) as concise bullets |
-| `signature_index` | `Symbol \| Kind \| File \| Signature \| Summary` | Rendered from matched `symbols[]` |
-| `scripts_table` | `Script / Command \| Invocation \| Description` | Merges `operations` facts (`fact.data.commands`) with `repo.scripts` |
-| `dependencies_table` | Languages/packages header + `Package \| Version \| Scope \| Ecosystem \| Linked Repo` | Falls back to `empty_message` if no dependencies match |
-| `env_table` | `Variable \| Default \| Required \| Description` | Expands `config` facts (`data.keys`, `defaults`, `required`, `statement`); falls back to raw `env_keys` when no `config` facts exist |
+| `signature_index` | GFM table with columns: `Symbol`, `Kind`, `File`, `Signature`, `Summary` | Rendered from matched `symbols[]` |
+| `scripts_table` | GFM table with columns: `Script / Command`, `Invocation`, `Description` | Merges `operations` facts (`fact.data.commands`) with `repo.scripts` |
+| `dependencies_table` | Languages/packages header + GFM table with columns: `Package`, `Version`, `Scope`, `Ecosystem`, `Linked Repo` | Falls back to `empty_message` if no dependencies match |
+| `env_table` | GFM table with columns: `Variable`, `Default`, `Required`, `Description` | Expands `config` facts (`data.keys`, `defaults`, `required`, `statement`); falls back to raw `env_keys` when no `config` facts exist |
 | `linked_repo_table` | Cross-repo boundary + dependency link table | Combines `fact.links[]` (hydrated with remote statements when `--sibling-index` is passed) and `dependencies` carrying `resolved_repo` |
 
 ---
