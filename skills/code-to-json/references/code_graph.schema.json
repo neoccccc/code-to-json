@@ -51,7 +51,10 @@
                 "minItems": 2,
                 "maxItems": 2
               },
-              "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+              "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "docstring": { "type": "string", "minLength": 1 },
+              "generated": { "type": "boolean", "const": true },
+              "has_parse_error": { "type": "boolean", "const": true }
             }
           },
           {
@@ -120,7 +123,35 @@
                     "static"
                   ]
                 }
-              }
+              },
+              "type_parameters": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "params": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name"],
+                  "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "type": { "type": "string", "minLength": 1 },
+                    "optional": { "type": "boolean", "const": true },
+                    "rest": { "type": "boolean", "const": true }
+                  }
+                }
+              },
+              "return_type": { "type": "string", "minLength": 1 },
+              "type": { "type": "string", "minLength": 1 },
+              "decorators": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "docstring": { "type": "string", "minLength": 1 }
             }
           }
         ]
@@ -145,7 +176,10 @@
               "instantiates",
               "extends",
               "implements",
+              "overrides",
               "decorates",
+              "returns",
+              "type_of",
               "references"
             ]
           },
@@ -171,6 +205,8 @@
               "extends",
               "implements",
               "decorates",
+              "returns",
+              "type_of",
               "references"
             ]
           },
@@ -180,4 +216,3 @@
     }
   }
 }
-

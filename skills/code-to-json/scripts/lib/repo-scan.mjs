@@ -7,7 +7,11 @@ import {
   sha256Buffer,
   toPosixPath,
 } from './canonical.mjs';
-import { loadTsConfigPaths, resolveTypeScriptGraph } from './resolver.mjs';
+import {
+  loadTsConfigPaths,
+  loadWorkspacePackages,
+  resolveTypeScriptGraph,
+} from './resolver.mjs';
 import { getTsDialectForPath, parseTypeScriptFile } from './ts-ast.mjs';
 
 const IGNORED_DIRS = new Set([
@@ -173,6 +177,7 @@ export async function scanRepository(
   const tsRelFiles = listTsFiles(absRoot, { includeTests });
   const knownRelSet = new Set(tsRelFiles);
   const tsConfig = loadTsConfigPaths(absRoot);
+  const workspacePackages = loadWorkspacePackages(absRoot);
   const { snapshot, repo } = getHeaderMetadata(absRoot, repoId);
 
   const parsedByPath = new Map();
@@ -185,7 +190,12 @@ export async function scanRepository(
     }
   }
 
-  const { nodes, edges, unresolved } = resolveTypeScriptGraph(parsedByPath, knownRelSet, tsConfig);
+  const { nodes, edges, unresolved } = resolveTypeScriptGraph(
+    parsedByPath,
+    knownRelSet,
+    tsConfig,
+    workspacePackages
+  );
 
   return canonicalizeGraph({
     version: GRAPH_VERSION,

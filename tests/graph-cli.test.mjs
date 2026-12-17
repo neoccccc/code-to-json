@@ -215,15 +215,15 @@ export function testRun() {
   assert.ok(
     hasEdge('sym:src/types.ts#Order:interface', 'sym:src/types.ts#Order.status:property', 'contains')
   );
-  // Member-level type reference from Order.status -> OrderStatus and Order.onSave -> Tag
+  // Member-level `type_of` edges from Order.status -> OrderStatus and Order.onSave -> Tag
   assert.ok(
-    hasEdge('sym:src/types.ts#Order.status:property', 'sym:src/types.ts#OrderStatus:enum', 'references')
+    hasEdge('sym:src/types.ts#Order.status:property', 'sym:src/types.ts#OrderStatus:enum', 'type_of')
   );
   assert.ok(
-    hasEdge('sym:src/types.ts#Order.onSave:method', 'sym:src/types.ts#Tag:interface', 'references')
+    hasEdge('sym:src/types.ts#Order.onSave:method', 'sym:src/types.ts#Tag:interface', 'type_of')
   );
 
-  // Type alias intersection object members + contains + references
+  // Type alias intersection object members + contains + references + type_of
   assert.ok(nodeById.has('sym:src/types.ts#OrderStore:type'));
   assert.ok(nodeById.has('sym:src/types.ts#OrderStore.insert:method'));
   assert.ok(nodeById.has('sym:src/types.ts#OrderStore.defaultStatus:property'));
@@ -231,7 +231,21 @@ export function testRun() {
     hasEdge('sym:src/types.ts#OrderStore:type', 'sym:src/types.ts#BaseStore:interface', 'references')
   );
   assert.ok(
-    hasEdge('sym:src/types.ts#OrderStore.insert:method', 'sym:src/types.ts#Order:interface', 'references')
+    hasEdge('sym:src/types.ts#OrderStore.insert:method', 'sym:src/types.ts#Order:interface', 'type_of')
+  );
+
+  // `returns` and `overrides` edges on OrderService methods
+  assert.ok(
+    hasEdge('sym:src/service.ts#OrderService.findById:method', 'sym:src/types.ts#Order:interface', 'returns')
+  );
+  assert.ok(
+    hasEdge('sym:src/service.ts#createService:function', 'sym:src/service.ts#OrderService:class', 'returns')
+  );
+  assert.ok(
+    hasEdge('sym:src/service.ts#OrderService.insert:method', 'sym:src/types.ts#OrderStore.insert:method', 'overrides')
+  );
+  assert.ok(
+    hasEdge('sym:src/service.ts#OrderService.findById:method', 'sym:src/types.ts#BaseStore.findById:method', 'overrides')
   );
 
   // Namespace + nested function
@@ -493,4 +507,200 @@ test('code-to-json runs cleanly when dropped into an isolated target repo .githu
     })
   );
   assert.equal(val.ok, true);
+});
+
+test('sweet-spot bundle: metadata, constructor param properties, typed receivers, destructured exports, workspaces, and file diagnostics', async (t) => {
+  const repo = makeTempDir('sweet-spot');
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+  writeFiles(repo, {
+    'package.json': JSON.stringify({
+      name: 'monorepo-root',
+      private: true,
+      workspaces: ['packages/*'],
+    }),
+    'packages/core/package.json': JSON.stringify({
+      name: '@acme/core',
+      version: '1.0.0',
+      main: './dist/index.js',
+      exports: {
+        '.': './dist/index.js',
+        './types': './src/types.ts',
+      },
+    }),
+    'packages/core/src/types.ts': `
+/** Core repository contract. */
+export interface Repo<T extends { id: string }> {
+  /** Save an entity. */
+  save(item: T): Promise<boolean>;
+}
+`,
+    'packages/core/src/index.ts': `
+export * from './types';
+export interface User {
+  id: string;
+}
+`,
+    'packages/api/package.json': JSON.stringify({
+      name: '@acme/api',
+      version: '1.0.0',
+    }),
+    'packages/api/src/user-service.ts': `
+/**
+ * User service module.
+ */
+
+import { Injectable } from '@nestjs/common';
+import { Repo, User } from '@acme/core';
+
+/** Concrete user store. */
+export class UserRepo implements Repo<User> {
+  async save(item: User): Promise<boolean> {
+    return Boolean(item.id);
+  }
+}
+
+/** Handles user workflows. */
+@Injectable()
+export class UserService<T extends User = User> {
+  constructor(private readonly repo: UserRepo) {}
+
+  /** Persist a user via injected repo. */
+  async register(user: T, fallback?: Repo<User>): Promise<boolean> {
+    await this.repo.save(user);
+    if (fallback) {
+      await fallback.save(user);
+    }
+    return true;
+  }
+}
+
+export function buildService(): UserService {
+  const repo = new UserRepo();
+  return new UserService(repo);
+}
+
+export async function runAll(u: User): Promise<boolean> {
+  const svc = buildService();
+  await svc.register(u);
+  return new UserRepo().save(u);
+}
+
+const hooks = { useUser: () => null, useUsers: () => [] };
+export const { useUser, useUsers } = hooks;
+`,
+    'packages/api/src/schema.generated.ts': `// @generated DO NOT EDIT\nexport const VERSION = 1;\n`,
+    'packages/api/src/broken.ts': `export function broken( { return 1; }\n`,
+  });
+
+  const graph = await scanRepository(repo);
+  const validation = validateGraph(graph);
+  assert.equal(validation.ok, true, `Validation errors: ${validation.errors.join('; ')}`);
+
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const hasEdge = (source, target, kind) =>
+    graph.edges.some((e) => e.source === source && e.target === target && e.kind === kind);
+
+  // 1. Monorepo workspace package resolution (`@acme/core` -> file:, NOT ext:)
+  assert.ok(
+    hasEdge('file:packages/api/src/user-service.ts', 'file:packages/core/src/index.ts', 'imports')
+  );
+  assert.equal(
+    hasEdge('file:packages/api/src/user-service.ts', 'ext:@acme/core', 'imports'),
+    false
+  );
+  assert.ok(
+    hasEdge('file:packages/api/src/user-service.ts', 'ext:@nestjs/common', 'imports')
+  );
+
+  // 2. Metadata: docstring, type_parameters, params, return_type, decorators (including external @Injectable)
+  const svcClass = nodeById.get('sym:packages/api/src/user-service.ts#UserService:class');
+  assert.equal(svcClass.docstring, 'Handles user workflows.');
+  assert.deepEqual(svcClass.type_parameters, ['T extends User = User']);
+  assert.deepEqual(svcClass.decorators, ['Injectable()']);
+
+  const registerMethod = nodeById.get(
+    'sym:packages/api/src/user-service.ts#UserService.register:method'
+  );
+  assert.equal(registerMethod.docstring, 'Persist a user via injected repo.');
+  assert.equal(registerMethod.return_type, 'Promise<boolean>');
+  assert.deepEqual(registerMethod.params, [
+    { name: 'user', type: 'T' },
+    { name: 'fallback', type: 'Repo<User>', optional: true },
+  ]);
+
+  // File-level docstring + diagnostics (`generated`, `has_parse_error`)
+  assert.equal(
+    nodeById.get('file:packages/api/src/user-service.ts').docstring,
+    'User service module.'
+  );
+  assert.equal(nodeById.get('file:packages/api/src/schema.generated.ts').generated, true);
+  assert.equal(nodeById.get('file:packages/api/src/broken.ts').has_parse_error, true);
+
+  // 3. Constructor parameter property emitted as `property` node with `type` + `type_of` edge
+  const repoProp = nodeById.get('sym:packages/api/src/user-service.ts#UserService.repo:property');
+  assert.ok(repoProp);
+  assert.equal(repoProp.type, 'UserRepo');
+  assert.deepEqual(repoProp.modifiers, ['private', 'readonly']);
+  assert.ok(
+    hasEdge(
+      'sym:packages/api/src/user-service.ts#UserService.repo:property',
+      'sym:packages/api/src/user-service.ts#UserRepo:class',
+      'type_of'
+    )
+  );
+
+  // 4. Typed receiver resolution:
+  //    - `this.repo.save(user)` -> UserRepo.save
+  //    - `fallback.save(user)` -> Repo.save (interface param receiver)
+  //    - `svc.register(u)` -> UserService.register (inferred via `buildService()` return_type)
+  //    - `new UserRepo().save(u)` -> UserRepo.save (chained `new`)
+  assert.ok(
+    hasEdge(
+      'sym:packages/api/src/user-service.ts#UserService.register:method',
+      'sym:packages/api/src/user-service.ts#UserRepo.save:method',
+      'calls'
+    )
+  );
+  assert.ok(
+    hasEdge(
+      'sym:packages/api/src/user-service.ts#UserService.register:method',
+      'sym:packages/core/src/types.ts#Repo.save:method',
+      'calls'
+    )
+  );
+  assert.ok(
+    hasEdge(
+      'sym:packages/api/src/user-service.ts#runAll:function',
+      'sym:packages/api/src/user-service.ts#UserService.register:method',
+      'calls'
+    )
+  );
+  assert.ok(
+    hasEdge(
+      'sym:packages/api/src/user-service.ts#runAll:function',
+      'sym:packages/api/src/user-service.ts#UserRepo.save:method',
+      'calls'
+    )
+  );
+
+  // 5. `overrides` edge across workspace boundary (UserRepo.save -> @acme/core Repo.save)
+  assert.ok(
+    hasEdge(
+      'sym:packages/api/src/user-service.ts#UserRepo.save:method',
+      'sym:packages/core/src/types.ts#Repo.save:method',
+      'overrides'
+    )
+  );
+  const hier = traverseGraph(graph, { hierarchy: 'sym:packages/core/src/types.ts#Repo.save:method' });
+  assert.ok(
+    hier.descendants.some(
+      (d) => d.node.id === 'sym:packages/api/src/user-service.ts#UserRepo.save:method'
+    )
+  );
+
+  // 6. Destructured exported bindings
+  assert.ok(nodeById.has('sym:packages/api/src/user-service.ts#useUser:constant'));
+  assert.ok(nodeById.has('sym:packages/api/src/user-service.ts#useUsers:constant'));
+  assert.equal(nodeById.get('sym:packages/api/src/user-service.ts#useUser:constant').exported, true);
 });
