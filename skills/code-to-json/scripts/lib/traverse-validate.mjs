@@ -19,11 +19,14 @@ const DEPENDENCY_EDGE_KINDS = new Set([
   'instantiates',
   'extends',
   'implements',
+  'overrides',
   'decorates',
+  'returns',
+  'type_of',
   'references',
 ]);
 
-const HIERARCHY_EDGE_KINDS = new Set(['extends', 'implements']);
+const HIERARCHY_EDGE_KINDS = new Set(['extends', 'implements', 'overrides']);
 
 export function buildStats(graph) {
   const nodes = graph.nodes || [];
@@ -159,6 +162,15 @@ export function validateGraph(graph) {
       if (node.language !== 'typescript' && node.language !== 'tsx') {
         errors.push(`${node.id}: file language must be 'typescript' or 'tsx'.`);
       }
+      if (node.docstring !== undefined && (typeof node.docstring !== 'string' || !node.docstring)) {
+        errors.push(`${node.id}: docstring must be a non-empty string when present.`);
+      }
+      if (node.generated !== undefined && node.generated !== true) {
+        errors.push(`${node.id}: generated must be true when present.`);
+      }
+      if (node.has_parse_error !== undefined && node.has_parse_error !== true) {
+        errors.push(`${node.id}: has_parse_error must be true when present.`);
+      }
       filePaths.add(node.path);
     } else if (SYMBOL_KINDS.has(node.kind)) {
       if (!SYM_ID_REGEX.test(node.id)) {
@@ -183,6 +195,47 @@ export function validateGraph(graph) {
             }
           }
         }
+      }
+      if (node.type_parameters !== undefined) {
+        if (
+          !Array.isArray(node.type_parameters) ||
+          node.type_parameters.length === 0 ||
+          node.type_parameters.some((t) => typeof t !== 'string' || !t)
+        ) {
+          errors.push(`${node.id}: type_parameters must be a non-empty string[] when present.`);
+        }
+      }
+      if (node.params !== undefined) {
+        if (!Array.isArray(node.params) || node.params.length === 0) {
+          errors.push(`${node.id}: params must be a non-empty array when present.`);
+        } else {
+          for (const p of node.params) {
+            if (!p || typeof p !== 'object' || typeof p.name !== 'string' || !p.name) {
+              errors.push(`${node.id}: each param must have a non-empty string name.`);
+            }
+            if (p?.type !== undefined && (typeof p.type !== 'string' || !p.type)) {
+              errors.push(`${node.id}: param '${p.name}' type must be a non-empty string when present.`);
+            }
+          }
+        }
+      }
+      if (node.return_type !== undefined && (typeof node.return_type !== 'string' || !node.return_type)) {
+        errors.push(`${node.id}: return_type must be a non-empty string when present.`);
+      }
+      if (node.type !== undefined && (typeof node.type !== 'string' || !node.type)) {
+        errors.push(`${node.id}: type must be a non-empty string when present.`);
+      }
+      if (node.decorators !== undefined) {
+        if (
+          !Array.isArray(node.decorators) ||
+          node.decorators.length === 0 ||
+          node.decorators.some((d) => typeof d !== 'string' || !d)
+        ) {
+          errors.push(`${node.id}: decorators must be a non-empty string[] when present.`);
+        }
+      }
+      if (node.docstring !== undefined && (typeof node.docstring !== 'string' || !node.docstring)) {
+        errors.push(`${node.id}: docstring must be a non-empty string when present.`);
       }
     }
   }

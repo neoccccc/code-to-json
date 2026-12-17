@@ -30,7 +30,10 @@ export const EDGE_KINDS = new Set([
   'instantiates',
   'extends',
   'implements',
+  'overrides',
   'decorates',
+  'returns',
+  'type_of',
   'references',
 ]);
 
@@ -41,6 +44,8 @@ export const UNRESOLVED_KINDS = new Set([
   'extends',
   'implements',
   'decorates',
+  'returns',
+  'type_of',
   'references',
 ]);
 
@@ -99,9 +104,25 @@ export function uniqueSorted(values) {
   return Array.from(new Set(values)).sort(compareStrings);
 }
 
+function canonicalizeParams(params) {
+  if (!Array.isArray(params) || params.length === 0) return [];
+  const out = [];
+  for (const p of params) {
+    if (!p || typeof p.name !== 'string' || !p.name.trim()) continue;
+    const item = { name: p.name.trim() };
+    if (typeof p.type === 'string' && p.type.trim().length > 0) {
+      item.type = p.type.trim();
+    }
+    if (p.optional === true) item.optional = true;
+    if (p.rest === true) item.rest = true;
+    out.push(item);
+  }
+  return out;
+}
+
 function canonicalizeNode(node) {
   if (node.kind === 'file') {
-    return {
+    const out = {
       id: node.id,
       kind: 'file',
       name: node.name,
@@ -110,6 +131,12 @@ function canonicalizeNode(node) {
       lines: [node.lines[0], node.lines[1]],
       hash: node.hash,
     };
+    if (typeof node.docstring === 'string' && node.docstring.trim().length > 0) {
+      out.docstring = node.docstring.trim();
+    }
+    if (node.generated === true) out.generated = true;
+    if (node.has_parse_error === true) out.has_parse_error = true;
+    return out;
   }
 
   const out = {
@@ -132,6 +159,37 @@ function canonicalizeNode(node) {
   );
   if (mods.length > 0) {
     out.modifiers = mods;
+  }
+
+  const typeParams = (node.type_parameters || [])
+    .filter((tp) => typeof tp === 'string' && tp.trim().length > 0)
+    .map((tp) => tp.trim());
+  if (typeParams.length > 0) {
+    out.type_parameters = typeParams;
+  }
+
+  const params = canonicalizeParams(node.params);
+  if (params.length > 0) {
+    out.params = params;
+  }
+
+  if (typeof node.return_type === 'string' && node.return_type.trim().length > 0) {
+    out.return_type = node.return_type.trim();
+  }
+
+  if (typeof node.type === 'string' && node.type.trim().length > 0) {
+    out.type = node.type.trim();
+  }
+
+  const decorators = (node.decorators || [])
+    .filter((d) => typeof d === 'string' && d.trim().length > 0)
+    .map((d) => d.trim());
+  if (decorators.length > 0) {
+    out.decorators = decorators;
+  }
+
+  if (typeof node.docstring === 'string' && node.docstring.trim().length > 0) {
+    out.docstring = node.docstring.trim();
   }
 
   return out;
