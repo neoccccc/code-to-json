@@ -1,7 +1,7 @@
 {
   "name": "code-to-json-skill",
-  "version": "0.1.0",
-  "description": "Self-contained code-to-json bootstrap skill and Tree-sitter CLI.",
+  "version": "0.4.0",
+  "description": "Lean TypeScript AST relationship graph skill and Tree-sitter CLI (v0.4).",
   "private": true,
   "type": "module",
   "engines": {

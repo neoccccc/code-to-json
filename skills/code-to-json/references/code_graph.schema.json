@@ -1,0 +1,183 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://code-to-json.local/schemas/code_graph.schema.json",
+  "title": "TypeScript Code Graph (v0.4)",
+  "description": "Lean deterministic TypeScript AST graph (unified nodes[] + typed edges[] + compact unresolved[]) built for graph traversal and decoupled enrichment via stable node IDs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "snapshot", "repo", "nodes", "edges", "unresolved"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "type": "string", "const": "0.4" },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "dirty", "generated_at"],
+      "properties": {
+        "commit": { "type": ["string", "null"] },
+        "dirty": { "type": "boolean" },
+        "generated_at": { "type": "string", "minLength": 1 }
+      }
+    },
+    "repo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "name", "path", "language", "lines", "hash"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^file:.+" },
+              "kind": { "type": "string", "const": "file" },
+              "name": { "type": "string", "minLength": 1 },
+              "path": { "type": "string", "minLength": 1 },
+              "language": { "type": "string", "enum": ["typescript", "tsx"] },
+              "lines": {
+                "type": "array",
+                "prefixItems": [
+                  { "type": "integer", "minimum": 1 },
+                  { "type": "integer", "minimum": 1 }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "kind",
+              "name",
+              "qualified_name",
+              "path",
+              "lines",
+              "hash",
+              "exported"
+            ],
+            "properties": {
+              "id": { "type": "string", "pattern": "^sym:.+#.+:[a-z_]+(@[0-9]+)?$" },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "class",
+                  "interface",
+                  "type",
+                  "enum",
+                  "enum_member",
+                  "namespace",
+                  "function",
+                  "method",
+                  "constructor",
+                  "property",
+                  "constant",
+                  "variable",
+                  "component"
+                ]
+              },
+              "name": { "type": "string", "minLength": 1 },
+              "qualified_name": { "type": "string", "minLength": 1 },
+              "path": { "type": "string", "minLength": 1 },
+              "lines": {
+                "type": "array",
+                "prefixItems": [
+                  { "type": "integer", "minimum": 1 },
+                  { "type": "integer", "minimum": 1 }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "exported": { "type": "boolean" },
+              "signature": { "type": "string", "minLength": 1 },
+              "modifiers": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "abstract",
+                    "ambient",
+                    "async",
+                    "generator",
+                    "private",
+                    "protected",
+                    "public",
+                    "readonly",
+                    "static"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "target", "kind"],
+        "properties": {
+          "source": { "type": "string", "pattern": "^(file|sym):.+" },
+          "target": { "type": "string", "pattern": "^(file|sym|ext):.+" },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "contains",
+              "imports",
+              "exports",
+              "calls",
+              "instantiates",
+              "extends",
+              "implements",
+              "decorates",
+              "references"
+            ]
+          },
+          "line": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "unresolved": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "name", "kind", "line"],
+        "properties": {
+          "source": { "type": "string", "pattern": "^(file|sym):.+" },
+          "name": { "type": "string", "minLength": 1 },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "imports",
+              "calls",
+              "instantiates",
+              "extends",
+              "implements",
+              "decorates",
+              "references"
+            ]
+          },
+          "line": { "type": "integer", "minimum": 1 }
+        }
+      }
+    }
+  }
+}
+

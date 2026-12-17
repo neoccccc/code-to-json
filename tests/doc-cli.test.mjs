@@ -5,9 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { linkLoadedIndexes } from '../skills/code-to-json/scripts/lib/link-query.mjs';
-import { applyPatch } from '../skills/code-to-json/scripts/lib/patch-validate.mjs';
-import { scanRepository, syncRepository } from '../skills/code-to-json/scripts/lib/repo-scan.mjs';
+import { linkLoadedIndexes } from '../skills/fact-index-update/scripts/lib/link-query.mjs';
+import { applyPatch } from '../skills/fact-index-update/scripts/lib/patch-validate.mjs';
+import { scanRepository, syncRepository } from '../skills/fact-index-update/scripts/lib/repo-scan.mjs';
 import { previewContract } from '../skills/doc-contract/scripts/lib/preview-selector.mjs';
 
 import {

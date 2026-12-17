@@ -5,23 +5,23 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { readJsonFile, writeCanonicalIndex } from '../skills/code-to-json/scripts/lib/canonical.mjs';
+import { readJsonFile, writeCanonicalIndex } from '../skills/fact-index-update/scripts/lib/canonical.mjs';
 import {
   buildPlan,
   buildStatus,
   buildTodo,
   linkLoadedIndexes,
   queryIndex,
-} from '../skills/code-to-json/scripts/lib/link-query.mjs';
+} from '../skills/fact-index-update/scripts/lib/link-query.mjs';
 import {
   applyPatch,
   buildNestedClosureSet,
   getSymbolEnrichmentTier,
   validateIndex,
-} from '../skills/code-to-json/scripts/lib/patch-validate.mjs';
-import { scanRepository, syncRepository } from '../skills/code-to-json/scripts/lib/repo-scan.mjs';
+} from '../skills/fact-index-update/scripts/lib/patch-validate.mjs';
+import { scanRepository, syncRepository } from '../skills/fact-index-update/scripts/lib/repo-scan.mjs';
 
-const BOOTSTRAP_CLI_PATH = path.resolve('skills/code-to-json/scripts/fact-cli.mjs');
+const BOOTSTRAP_CLI_PATH = path.resolve('skills/fact-index-update/scripts/fact-cli.mjs');
 const UPDATE_CLI_PATH = path.resolve('skills/fact-index-update/scripts/fact-cli.mjs');
 
 function makeTempDir(prefix) {
@@ -816,56 +816,29 @@ test('body-only helper change stays bounded to 1 hop while cross-repo target_has
   ]);
 });
 
-test('both skills include standalone package.json and run cleanly when copied into an isolated target repo .github/skills/', (t) => {
+test('fact-index-update includes standalone package.json and runs cleanly when copied into an isolated target repo .github/skills/', (t) => {
   const targetRepo = makeTempDir('isolated-github-skills');
   t.after(() => fs.rmSync(targetRepo, { recursive: true, force: true }));
 
   const ghSkillsDir = path.join(targetRepo, '.github/skills');
-  const destBootstrap = path.join(ghSkillsDir, 'code-to-json');
   const destUpdate = path.join(ghSkillsDir, 'fact-index-update');
   fs.mkdirSync(ghSkillsDir, { recursive: true });
-  fs.cpSync(path.resolve('skills/code-to-json'), destBootstrap, { recursive: true });
   fs.cpSync(path.resolve('skills/fact-index-update'), destUpdate, { recursive: true });
 
-  // Verify standalone package.json exists in each skill and no vendor folder exists
-  const bootstrapPkg = readJsonFile(path.join(destBootstrap, 'package.json'));
+  // Verify standalone package.json exists and no vendor folder exists
   const updatePkg = readJsonFile(path.join(destUpdate, 'package.json'));
-  assert.ok(bootstrapPkg.dependencies['web-tree-sitter']);
-  assert.ok(bootstrapPkg.dependencies['tree-sitter-wasms']);
   assert.ok(updatePkg.dependencies['web-tree-sitter']);
-  assert.equal(fs.existsSync(path.join(destBootstrap, 'scripts/vendor')), false);
+  assert.ok(updatePkg.dependencies['tree-sitter-wasms']);
   assert.equal(fs.existsSync(path.join(destUpdate, 'scripts/vendor')), false);
 
-  // Verify shared CLI scripts & JSON schemas stay byte-identical across both skills
-  assert.equal(
-    fs.readFileSync(path.join(destBootstrap, 'scripts/fact-cli.mjs'), 'utf8'),
-    fs.readFileSync(path.join(destUpdate, 'scripts/fact-cli.mjs'), 'utf8')
-  );
-  assert.equal(
-    fs.readFileSync(path.join(destBootstrap, 'references/fact_index.schema.json'), 'utf8'),
-    fs.readFileSync(path.join(destUpdate, 'references/fact_index.schema.json'), 'utf8')
-  );
-  assert.equal(
-    fs.readFileSync(path.join(destBootstrap, 'references/taxonomy.schema.json'), 'utf8'),
-    fs.readFileSync(path.join(destUpdate, 'references/taxonomy.schema.json'), 'utf8')
-  );
-  for (const libFile of fs.readdirSync(path.join(destBootstrap, 'scripts/lib'))) {
-    assert.equal(
-      fs.readFileSync(path.join(destBootstrap, 'scripts/lib', libFile), 'utf8'),
-      fs.readFileSync(path.join(destUpdate, 'scripts/lib', libFile), 'utf8'),
-      `Mismatch in scripts/lib/${libFile} between code-to-json and fact-index-update`
-    );
-  }
-
   // Simulate `npm install --prefix <skill>` offline inside sandbox by linking installed packages
-  fs.symlinkSync(path.resolve('node_modules'), path.join(destBootstrap, 'node_modules'));
   fs.symlinkSync(path.resolve('node_modules'), path.join(destUpdate, 'node_modules'));
 
   writeFiles(targetRepo, {
     'src/worker.js': `export const RETRIES = 3;\nexport function runJob(id) {\n  return { id, retries: RETRIES };\n}\n`,
   });
 
-  const copiedBootstrapCli = path.join(ghSkillsDir, 'code-to-json/scripts/fact-cli.mjs');
+  const copiedBootstrapCli = path.join(ghSkillsDir, 'fact-index-update/scripts/fact-cli.mjs');
   const copiedUpdateCli = path.join(ghSkillsDir, 'fact-index-update/scripts/fact-cli.mjs');
 
   // 1. Run standalone `code-to-json` `scan` from `.github/skills/code-to-json/`
