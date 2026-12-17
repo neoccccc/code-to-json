@@ -1,6 +1,6 @@
 # code-to-json, fact-index-update, doc-contract & doc-generate
 
-Four **self-contained portable agent skills** ready to drop directly into any repository's `.github/skills/` (or `.agents/skills/`) to generate and maintain **`fact_index.json`** (`v0.3`), author reusable **Document Contracts**, and generate/update **Markdown documentation**.
+Four **self-contained portable agent skills** ready to drop directly into any repository's `.github/skills/` (or `.agents/skills/`): **`code-to-json`** (`v0.4` lean TypeScript AST relationship graph) alongside the `v0.3` incremental indexing and documentation pipeline (**`fact-index-update`**, **`doc-contract`**, and **`doc-generate`**). See [docs/design/README.md](./docs/design/README.md) for full `v0.4` and `v0.3` architecture and schema design docs.
 
 ## Drop-In Usage (`.github/skills/`)
 
@@ -18,10 +18,9 @@ npm install --prefix /path/to/target-repo/.github/skills/fact-index-update
 
 ## Skills
 
-1. **`code-to-json`** ([skills/code-to-json/SKILL.md](./skills/code-to-json/SKILL.md)) — **Bootstrap Skill**:
-   * Scans an unindexed repository (`scan`) into a **`v0.3`** `ai-docs/fact_index.json` across **TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`) and JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`)**, resolving `tsconfig.json` `paths`, `NodeNext` `.js`->`.ts` imports, and barrel re-exports; extracts exhaustive public + internal/private AST symbols (`function`, `method`, `constructor`, `class`, `interface`, `type`, `enum`, `namespace`, `property`, `variable`, `constant`, object helpers, `params`, `return_type`, `async`, `generator`, `throws`, `branches`, `calls`, `refs`, `env_keys`, docstrings).
-   * Supports **dynamic taxonomy configuration** (`--config` or auto-discovered `fact-taxonomy.json` / `.fact-index/taxonomy.json`) with **Scoped 5** default `fact_categories` (`interface`, `flow`, `config`, `operations`, `data`) and **8** strict default `entity_tags` (`config`, `data`, `domain`, `interface`, `operations`, `security`, `state`, `utility`) applied across files, symbols, and facts.
-   * Enforces 100% file and symbol `summary` + AST-backed `details` + `tags`, plus evidence-driven `require_coverage` gates (`env_keys`, `scripts`, `schema_files`) via `todo` and `validate --strict`.
+1. **`code-to-json`** ([skills/code-to-json/SKILL.md](./skills/code-to-json/SKILL.md)) — **Lean TypeScript AST Relationship Graph Skill (`v0.4`)**:
+   * Scans TypeScript & TSX repositories (`.ts`, `.tsx`, `.mts`, `.cts`) deterministically (`scan` / `sync`) into **`ai-docs/code_graph.json`** (`v0.4`) with unified `nodes[]`, 12 typed directed `edges[]` (`contains`, `imports`, `exports`, `calls`, `instantiates`, `extends`, `implements`, `overrides`, `decorates`, `returns`, `type_of`, `references`), `ext:<specifier>` external imports, and compact `unresolved[]`.
+   * Features offset-preserving pre-parse blanking (TS 5.0 `export type *` and TS 4.7 variance `<in T, out U>`), fine-grained member nodes (interface properties/methods, object-type alias members, enum members, constructor parameter properties, destructured exports, HOF class fields, ambient declarations, TSX components), optional AST metadata (`return_type`, `type`, `params`, `type_parameters`, `decorators`, `docstring`), file diagnostics (`generated`, `has_parse_error`), monorepo workspace package resolution, typed receiver call resolution, shift-tolerant node IDs/hashes for decoupled enrichment, and built-in graph `traverse` + `validate` commands.
 2. **`fact-index-update`** ([skills/fact-index-update/SKILL.md](./skills/fact-index-update/SKILL.md)) — **Incremental PR & Cross-Repo Update Skill**:
    * Synchronizes an existing `ai-docs/fact_index.json` (`sync` + optional `link`), preserves `summary`, `details`, and `tags`, automatically shifts line numbers on unchanged symbols via `hash`, migrates renamed files (including embedded `file:`/`sym:` IDs in `details` and `fact.data`), detects taxonomy config diffs, deterministically cascades `stale: true` across AST `calls`/`refs`, `fact.data` chains, and cross-repo `target_hash` links, orders `todo` topologically by `dependency_depth`, and enforces surgical `patch` updates + AST-backed `validate --strict`.
 3. **`doc-contract`** ([skills/doc-contract/SKILL.md](./skills/doc-contract/SKILL.md)) — **Portable Document Contract Authoring Skill**:
@@ -35,17 +34,16 @@ npm install --prefix /path/to/target-repo/.github/skills/fact-index-update
 
 ```text
 skills/
-├── code-to-json/                     # Drop-in folder for .github/skills/code-to-json
+├── code-to-json/                     # Drop-in folder for .github/skills/code-to-json (v0.4 TS AST Graph)
 │   ├── SKILL.md
 │   ├── package.json
 │   ├── references/
-│   │   ├── fact_index.schema.json
-│   │   ├── taxonomy.schema.json
-│   │   └── schema-and-ids.md
+│   │   ├── code_graph.schema.json
+│   │   └── graph-schema.md
 │   └── scripts/
-│       ├── fact-cli.mjs
+│       ├── graph-cli.mjs
 │       └── lib/*.mjs
-├── fact-index-update/                # Drop-in folder for .github/skills/fact-index-update
+├── fact-index-update/                # Drop-in folder for .github/skills/fact-index-update (v0.3)
 │   ├── SKILL.md
 │   ├── package.json
 │   ├── references/
@@ -75,8 +73,12 @@ skills/
         ├── doc-cli.mjs
         └── lib/*.mjs
 
+docs/
+└── design/                           # Architecture & schema design docs (v0.4 + v0.3 4-skill system)
+
 tests/
-├── fact-cli.test.mjs                 # Automated end-to-end test suite for code-to-json & fact-index-update
+├── graph-cli.test.mjs                # Automated test suite for code-to-json v0.4 TS AST graph & traversal CLI
+├── fact-cli.test.mjs                 # Automated end-to-end test suite for v0.3 fact-index-update CLI
 ├── contract-cli.test.mjs             # Automated test suite for doc-contract CLI, linter, presets & preview
 └── doc-cli.test.mjs                  # Automated test suite for doc-generate CLI, templates, lockfile, focus & manual blocks
 ```
